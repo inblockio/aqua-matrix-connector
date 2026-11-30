@@ -126,15 +126,20 @@ pub enum Target<'a> {
     Room(&'a RoomEntry),
 }
 
-/// Structural room-id check: `!opaque:server`, no whitespace.
+/// Structural room-id check, no whitespace: `!opaque:server` (room versions
+/// up to 11) or `!opaque` (room version 12 and later, where the id is the
+/// create event's reference hash and carries no server name).
 pub fn is_valid_room_id(s: &str) -> bool {
     let Some(rest) = s.strip_prefix('!') else {
         return false;
     };
-    let Some((local, server)) = rest.split_once(':') else {
+    if rest.is_empty() || s.chars().any(char::is_whitespace) {
         return false;
-    };
-    !local.is_empty() && !server.is_empty() && !s.chars().any(char::is_whitespace)
+    }
+    match rest.split_once(':') {
+        Some((local, server)) => !local.is_empty() && !server.is_empty(),
+        None => true,
+    }
 }
 
 /// What the daemon does with an invite (pure decision, see `handle_invite`).
@@ -268,7 +273,7 @@ fn people_and_rooms(
         }
         if !is_valid_room_id(r.room_id.trim()) {
             return Err(format!(
-                "[[rooms]] entry {:?}: {:?} is not a valid room id (!opaque:server)",
+                "[[rooms]] entry {:?}: {:?} is not a valid room id (!opaque:server or !opaque)",
                 r.name, r.room_id
             ));
         }
@@ -361,7 +366,7 @@ fn parse_observers(
         let room_id = o.room_id.trim().to_string();
         if !is_valid_room_id(&room_id) {
             return Err(fail(format!(
-                "{:?} is not a valid room id (!opaque:server)",
+                "{:?} is not a valid room id (!opaque:server or !opaque)",
                 o.room_id
             )));
         }
@@ -817,8 +822,8 @@ room_id = " !rvKzMvUBBaewXApthx:matrix.inblock.io "
     fn rejects_bad_room_entries() {
         let bad_id = "[[rooms]]\nname = \"x\"\nroom_id = \"#alias:server\"\n";
         assert!(parse_all(bad_id).is_err());
-        let no_server = "[[rooms]]\nname = \"x\"\nroom_id = \"!abc\"\n";
-        assert!(parse_all(no_server).is_err());
+        let empty_server = "[[rooms]]\nname = \"x\"\nroom_id = \"!abc:\"\n";
+        assert!(parse_all(empty_server).is_err());
         let empty = "[[rooms]]\nname = \" \"\nroom_id = \"!a:b\"\n";
         assert!(parse_all(empty).is_err());
         let mxid_name = "[[rooms]]\nname = \"@x:y\"\nroom_id = \"!a:b\"\n";
@@ -1058,7 +1063,7 @@ note = "dev-connector inbox_read (D10): read-only member, not counted"
             "name = \"o\"\nmxid = \"@reader\"\nroom_id = \"!r:x\"",
             // malformed room id
             "name = \"o\"\nmxid = \"@reader:x\"\nroom_id = \"#alias:x\"",
-            "name = \"o\"\nmxid = \"@reader:x\"\nroom_id = \"!r\"",
+            "name = \"o\"\nmxid = \"@reader:x\"\nroom_id = \"!r:\"",
             // empty name, name that is an MXID or room id
             "name = \" \"\nmxid = \"@reader:x\"\nroom_id = \"!r:x\"",
             "name = \"@o:x\"\nmxid = \"@reader:x\"\nroom_id = \"!r:x\"",
@@ -1105,6 +1110,24 @@ note = "dev-connector inbox_read (D10): read-only member, not counted"
         assert!(a.resolve_target(TIM_DM).is_none());
         assert!(!a.is_listed_room(TIM_DM));
         assert!(!a.refusal("x").contains("voice-inbox"));
+    }
+
+    #[test]
+    fn room_ids_with_and_without_server_name() {
+        // Room versions up to 11: `!opaque:server`.
+        assert!(is_valid_room_id("!AdDArvtrbgUWqvQFhN:matrix.inblock.io"));
+        // Room version 12: the create event's hash, no server name.
+        assert!(is_valid_room_id(
+            "!bI9kZzKbVj_xpkCd6qGYRXVG8HcGhrE3lF5PS7pstho"
+        ));
+        for bad in ["", "!", "!:server", "!opaque:", "opaque:server", "@u:server", "!a b", "!a:b c"] {
+            assert!(!is_valid_room_id(bad), "{bad:?} must be refused");
+        }
+        let file = format!(
+            "{GOOD}\n[[rooms]]\nname = \"v12-room\"\nroom_id = \"!bI9kZzKbVj_xpkCd6qGYRXVG8HcGhrE3lF5PS7pstho\"\n"
+        );
+        let a = list(&file);
+        assert!(a.is_listed_room("!bI9kZzKbVj_xpkCd6qGYRXVG8HcGhrE3lF5PS7pstho"));
     }
 
     #[test]
