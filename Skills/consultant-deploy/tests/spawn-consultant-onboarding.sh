@@ -436,6 +436,12 @@ check "collision: exit 0, added as andreas-owner" bash -c '[ "$(cat "$1")" = 0 ]
 check "collision: the other Andreas untouched" bash -c '[ "$(al_entry "$1" "$2" | cut -d"|" -f1)" = Andreas ]' _ "$O3" "$OTHER"
 check "collision: new entry sits before the rooms comment and [[rooms]]" bash -c 'a=$(grep -n "andreas-owner" "$1" | cut -d: -f1); c=$(grep -n "^# the rooms" "$1" | cut -d: -f1); [ "$a" -lt "$c" ]' _ "$O3"
 
+# O3b: a room-version-12 room id (no :server, like the bridge accepts since #49) -> valid file, Owner added
+O3B="$SB/o3b.toml"; mk_al "$O3B" '[[rooms]]' 'name = "todos"' 'room_id = "!bI9kZzKbVj_xpkCd6qGYRXVG8HcGhrE3lF5PS7pstho"'
+spawn_owner o3b v12room "$O3B"
+check "v12 room id: exit 0, Owner added as v12room" bash -c '[ "$(cat "$1")" = 0 ] && [ "$(al_entry "$2" "$3" | cut -d"|" -f1)" = v12room ]' _ "$SB/out/o3b.rc" "$O3B" "$OWNER"
+check "v12 room id: the room entry kept" grep -q '^room_id = "!bI9kZzKbVj_xpkCd6qGYRXVG8HcGhrE3lF5PS7pstho"' "$O3B"
+
 # O4: label and <label>-owner both taken (a room counts) -> abort before launch
 O4="$SB/o4.toml"; mk_al "$O4" '[[recipients]]' 'name = "clash"' "mxid = \"$OTHER\"" '[[rooms]]' 'name = "CLASH-owner"' 'room_id = "!r:matrix.inblock.io"'
 cp "$O4" "$SB/o4.before"
@@ -453,6 +459,12 @@ spawn_owner o5 invalid "$O5"
 check "invalid file: exit non-zero, untouched, no podman" bash -c '[ "$(cat "$1")" != 0 ] && cmp -s "$2" "$3" && [ "$(backups "$2")" = 0 ]' _ "$SB/out/o5.rc" "$O5" "$SB/o5.before"
 check "invalid file: no podman call" no_podman
 check "invalid file: names the problem" has "$SB/out/o5.err" "duplicate name"
+# O5c: a room id with an empty server after the colon is still refused (bridge rule)
+O5C="$SB/o5c.toml"; mk_al "$O5C" '[[rooms]]' 'name = "bad"' 'room_id = "!abc:"'
+cp "$O5C" "$SB/o5c.before"
+spawn_owner o5c emptyserver "$O5C"
+check "empty room server: exit non-zero, untouched, no backup" bash -c '[ "$(cat "$1")" != 0 ] && cmp -s "$2" "$3" && [ "$(backups "$2")" = 0 ]' _ "$SB/out/o5c.rc" "$O5C" "$SB/o5c.before"
+check "empty room server: names the problem" has "$SB/out/o5c.err" "is not a valid room id"
 spawn_owner o5b missing "$SB/does-not-exist.toml"
 check "missing file: exit non-zero, no podman, not created" bash -c '[ "$(cat "$1")" != 0 ] && [ ! -e "$2" ]' _ "$SB/out/o5b.rc" "$SB/does-not-exist.toml"
 check "missing file: no podman call" no_podman

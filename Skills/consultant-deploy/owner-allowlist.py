@@ -19,7 +19,7 @@ The bridge daemon (crates/aqua-system-bridge/src/allowlist.rs, parse_all) reject
 on one bad entry, which silences the bridge, so every write is validated against the same rules
 before it replaces the file:
   - [[recipients]]: name non-empty after trim; mxid structurally @localpart:server, no whitespace
-  - [[rooms]]: name non-empty, not starting with @ or !; room_id !opaque:server; room ids unique
+  - [[rooms]]: name non-empty, not starting with @ or !; room_id !opaque:server or !opaque (room v12); room ids unique
   - names unique across recipients AND rooms (trimmed, ASCII case-insensitive)
 MXIDs compare ASCII case-insensitively (the bridge's eq_ignore_ascii_case; Synapse lowercases
 localparts).
@@ -65,10 +65,16 @@ def is_valid_mxid(s):
 
 
 def is_valid_room_id(s):
-    if not isinstance(s, str) or not s.startswith("!") or ":" not in s[1:]:
+    # Same rule as the bridge's is_valid_room_id (aqua-messenger allowlist.rs, #49): `!opaque:server`
+    # (room versions up to 11) or `!opaque` (room version 12+, the create event's reference hash, no
+    # server name). An empty opaque part, an empty server after a colon and whitespace are refused.
+    if not isinstance(s, str) or not s.startswith("!") or len(s) == 1 or any(c.isspace() for c in s):
         return False
-    local, server = s[1:].split(":", 1)
-    return bool(local) and bool(server) and not any(c.isspace() for c in s)
+    rest = s[1:]
+    if ":" not in rest:
+        return True
+    local, server = rest.split(":", 1)
+    return bool(local) and bool(server)
 
 
 def validate(text):
