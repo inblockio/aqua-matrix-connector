@@ -102,6 +102,23 @@ struct Args {
     /// marked processed).
     #[arg(long, env = "AQUA_SYSTEM_BRIDGE_INBOX_TRACK_PROCESSED")]
     inbox_track_processed: bool,
+    /// Per-target (person or room) send budget: maximum sends within the sliding rate window
+    /// (default 20; raise e.g. to 300 for host-multiplexed A2A agent swarms).
+    #[arg(
+        long,
+        env = "AQUA_SYSTEM_BRIDGE_RATE_LIMIT_COUNT",
+        default_value_t = aqua_system_bridge::RATE_LIMIT_COUNT as u64,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    rate_limit_count: u64,
+    /// Per-target sliding rate-limit window in seconds (default 600 = 10 minutes).
+    #[arg(
+        long,
+        env = "AQUA_SYSTEM_BRIDGE_RATE_LIMIT_WINDOW_SECS",
+        default_value_t = aqua_system_bridge::RATE_LIMIT_WINDOW_SECS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    rate_limit_window_secs: u64,
     /// Explicit Matrix device_id (default: derived from the DID, which is the
     /// primary's device). Required with --secondary.
     #[arg(long, env = "AQUA_SYSTEM_BRIDGE_DEVICE_ID")]
@@ -249,6 +266,8 @@ async fn main() -> anyhow::Result<()> {
     // The host profile: all six tools (the only profile with wait_for_reply),
     // origin tags, the file allow-list of people and [[rooms]].
     let mut profile = aqua_messenger::Profile::host();
+    profile.limits.rate_count = usize::try_from(args.rate_limit_count).unwrap_or(usize::MAX);
+    profile.limits.rate_window_secs = args.rate_limit_window_secs;
     profile.attachments = aqua_system_bridge::attachments::AttachmentPolicy {
         max_bytes: args.attachment_max_bytes,
         retention_days: args.attachment_retention_days,
@@ -289,8 +308,10 @@ async fn main() -> anyhow::Result<()> {
         hard_cap = inbox_policy.hard_cap,
         accept_media = inbox_policy.accept_media,
         track_processed = inbox_policy.track_processed,
+        rate_limit_count = args.rate_limit_count,
+        rate_limit_window_secs = args.rate_limit_window_secs,
         held = shared.inbox_len(),
-        "inbox policy in force"
+        "inbox and rate-limit policy in force"
     );
     let pruned = shared.prune_attachments();
     if pruned > 0 {
@@ -342,4 +363,30 @@ fn spawn_shutdown_listener(shutdown: Arc<Notify>) {
         }
         shutdown.notify_one();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_flags_default_and_override() {
+        let def = Args::try_parse_from(["aqua-system-bridged"]).expect("default args");
+        assert_eq!(def.rate_limit_count, aqua_system_bridge::RATE_LIMIT_COUNT as u64);
+        assert_eq!(def.rate_limit_window_secs, aqua_system_bridge::RATE_LIMIT_WINDOW_SECS);
+
+        let custom = Args::try_parse_from([
+            "aqua-system-bridged",
+            "--rate-limit-count",
+            "300",
+            "--rate-limit-window-secs",
+            "600",
+        ])
+        .expect("custom rate limit args");
+        assert_eq!(custom.rate_limit_count, 300);
+        assert_eq!(custom.rate_limit_window_secs, 600);
+
+        assert!(Args::try_parse_from(["aqua-system-bridged", "--rate-limit-count", "0"]).is_err());
+        assert!(Args::try_parse_from(["aqua-system-bridged", "--rate-limit-window-secs", "0"]).is_err());
+    }
 }

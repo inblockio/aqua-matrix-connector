@@ -142,9 +142,9 @@ fn tool_def(p: &Profile, name: &str) -> Value {
     let l = &p.limits;
     let host = p.default_to.is_none();
     let rate = format!(
-        "Rate-limited per person/room ({} per {} minutes)",
+        "Rate-limited per person/room ({} per {})",
         l.rate_count,
-        l.rate_window_secs / 60
+        l.format_rate_window()
     );
     let to_desc = match &p.default_to {
         None => "A person (allow-list name or full MXID) or a group room (room name or room id), see list_recipients.".to_string(),

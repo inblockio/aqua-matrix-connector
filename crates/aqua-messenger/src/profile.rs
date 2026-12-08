@@ -39,6 +39,18 @@ pub struct Limits {
     pub max_wait_secs: u64,
 }
 
+impl Limits {
+    /// Human-readable description of `rate_window_secs` (preserves exact `"N minutes"`
+    /// wording for whole-minute windows and falls back to `"Ns"` otherwise).
+    pub fn format_rate_window(&self) -> String {
+        if self.rate_window_secs >= 60 && self.rate_window_secs % 60 == 0 {
+            format!("{} minutes", self.rate_window_secs / 60)
+        } else {
+            format!("{}s", self.rate_window_secs)
+        }
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -227,5 +239,17 @@ mod tests {
         let off = host.with_inbox(InboxPolicy::default());
         assert!(!off.has_tool(T_MARK_PROCESSED));
         assert!(off.has_tool(T_WAIT_FOR_REPLY));
+    }
+
+    #[test]
+    fn format_rate_window_preserves_minutes_and_handles_seconds() {
+        let mut l = Limits::default();
+        assert_eq!(l.format_rate_window(), "10 minutes");
+        l.rate_window_secs = 60;
+        assert_eq!(l.format_rate_window(), "1 minutes");
+        l.rate_window_secs = 45;
+        assert_eq!(l.format_rate_window(), "45s");
+        l.rate_window_secs = 90;
+        assert_eq!(l.format_rate_window(), "90s");
     }
 }
