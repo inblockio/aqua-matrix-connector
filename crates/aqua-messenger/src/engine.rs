@@ -65,6 +65,9 @@ pub struct Mention {
 /// at which `send_message` splits a text into several events.
 pub const MAX_MENTION_BYTES: usize = 6_000;
 
+/// Longest `reason` a `delete_message` redaction carries (the room sees it).
+pub const MAX_REASON_BYTES: usize = 500;
+
 /// The message a send replies to, as far as the engine knows it. `room_id`,
 /// `sender` and `thread_root` are known when the target is an inbox entry;
 /// for a bare event id they are `None` and the transport loads the event from
@@ -143,6 +146,21 @@ pub trait Transport: Send + Sync + 'static {
     ) -> Result<Sent, String> {
         let _ = (to, event_id, markdown, mention);
         Err("editing messages is not supported by this messenger".into())
+    }
+    /// Delete (redact) `event_id`, a message this identity sent earlier in the
+    /// room `to` resolves to (the `delete_message` tool). The transport must
+    /// refuse, on the live room, anything that is not a message sent by this
+    /// identity itself, and answer an event that is already redacted clearly
+    /// (`ALREADY DELETED: ...`). `reason` is shown to the room. Default: not
+    /// supported.
+    async fn delete_message(
+        &self,
+        to: &Dest,
+        event_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Sent, String> {
+        let _ = (to, event_id, reason);
+        Err("deleting messages is not supported by this messenger".into())
     }
 }
 
@@ -956,6 +974,58 @@ impl<T: Transport> Engine<T> {
                 )
                 .await
             }
+            Request::DeleteMessage {
+                to,
+                event_id,
+                reason,
+                origin,
+            } => {
+                if let Err(r) = self.tool_enabled(jsonrpc::T_DELETE_MESSAGE) {
+                    return r;
+                }
+                let to = match self.to_or_default(&to, "delete_message", "`event_id`") {
+                    Ok(t) => t,
+                    Err(e) => return Response::err(e),
+                };
+                let target = match parse_reply_to(&event_id) {
+                    Ok(ReplyArg::EventId(id)) => id,
+                    _ => {
+                        return Response::err(format!(
+                            "invalid event id {event_id:?}: expected a Matrix event id (\"$...\")"
+                        ))
+                    }
+                };
+                let reason = match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                    None => None,
+                    Some(r) if r.len() > MAX_REASON_BYTES => {
+                        return Response::err(format!(
+                            "the reason is {} bytes; the cap is {MAX_REASON_BYTES}",
+                            r.len()
+                        ))
+                    }
+                    Some(r) if r.contains(['\n', '\r']) => {
+                        return Response::err("the reason must be one line of plain text")
+                    }
+                    Some(r) => Some(r.to_string()),
+                };
+                let info = json!({
+                    "kind": "delete",
+                    "redacts": target,
+                    "reason_bytes": reason.as_deref().map_or(0, str::len),
+                });
+                self.send(
+                    &to,
+                    Outgoing::Delete {
+                        event_id: target,
+                        reason,
+                    },
+                    &origin,
+                    None,
+                    None,
+                    info,
+                )
+                .await
+            }
             Request::WaitForReply {
                 from,
                 timeout_s,
@@ -1247,6 +1317,11 @@ impl<T: Transport> Engine<T> {
                     .edit_text(&dest, event_id, markdown, mention.as_ref())
                     .await
             }
+            Outgoing::Delete { event_id, reason } => {
+                self.transport
+                    .delete_message(&dest, event_id, reason.as_deref())
+                    .await
+            }
         };
         match outcome {
             Ok(sent) => {
@@ -1264,6 +1339,11 @@ impl<T: Transport> Engine<T> {
                 self.audit(a);
                 if let Outgoing::Edit { event_id, .. } = &out {
                     return Response::ok(json!({"event_id": sent.event_id, "replaces": event_id}));
+                }
+                if let Outgoing::Delete { event_id, .. } = &out {
+                    let mut data = json!({"event_id": sent.event_id, "redacts": event_id, "to_name": name, "to_kind": if is_room { "room" } else { "person" }});
+                    data[if is_room { "to_room_id" } else { "to_mxid" }] = json!(key);
+                    return Response::ok(data);
                 }
                 let mut data = json!({"event_id": sent.event_id, "to_name": name, "to_kind": if is_room { "room" } else { "person" }, "inbox_seq": inbox_seq});
                 data[if is_room { "to_room_id" } else { "to_mxid" }] = json!(key);
@@ -1286,6 +1366,9 @@ impl<T: Transport> Engine<T> {
                     a.extend(i.clone());
                 }
                 self.audit(a);
+                if matches!(out, Outgoing::Delete { .. }) {
+                    return Response::err(format!("NOT deleted in {name}: {e}"));
+                }
                 Response::err(format!("NOT delivered to {name}: {e}"))
             }
         }
@@ -1423,6 +1506,11 @@ enum Outgoing {
     File {
         path: PathBuf,
         caption: String,
+    },
+    /// A redaction of `event_id` (answered with `redacts`).
+    Delete {
+        event_id: String,
+        reason: Option<String>,
     },
     /// An `m.replace` edit of `event_id` (answered with `replaces`).
     Edit {

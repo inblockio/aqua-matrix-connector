@@ -74,6 +74,26 @@ impl Transport for Mock {
         self.send_text(to, &format!("EDIT {event_id} {m}{md}"), None)
             .await
     }
+    async fn delete_message(
+        &self,
+        to: &Dest,
+        event_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Sent, String> {
+        if event_id.starts_with("$foreign") {
+            return Err(format!(
+                "REFUSED: event {event_id} was sent by someone else, not by the bridge"
+            ));
+        }
+        if event_id.starts_with("$gone") {
+            return Err(format!(
+                "ALREADY DELETED: event {event_id} was redacted before; nothing to do"
+            ));
+        }
+        let r = reason.map(|r| format!(" [{r}]")).unwrap_or_default();
+        self.send_text(to, &format!("DELETE {event_id}{r}"), None)
+            .await
+    }
     async fn fetch(&self, req: FetchRequest) -> Result<Fetched, String> {
         self.fetches.fetch_add(1, Ordering::SeqCst);
         assert!(req.media.is_some());
@@ -1192,6 +1212,231 @@ async fn edit_is_refused_where_the_transport_cannot_edit() {
     assert!(r.error.unwrap().contains("not supported"));
     let r = e.handle(mention_send("owner", "owner", "x")).await;
     assert!(r.error.unwrap().contains("not supported"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+fn delete(to: &str, event_id: &str, reason: Option<&str>) -> Request {
+    Request::DeleteMessage {
+        to: to.into(),
+        event_id: event_id.into(),
+        reason: reason.map(Into::into),
+        origin: "trains@nuc10".into(),
+    }
+}
+
+#[tokio::test]
+async fn delete_message_redacts_one_event_and_audits_metadata_only() {
+    let (e, d) = host_with("delete", InboxPolicy::default());
+    let r = e
+        .handle(delete(
+            "daily-updates",
+            "$orig:x",
+            Some("outdated, withdrawn"),
+        ))
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        r.data,
+        json!({"event_id": "$ev1", "redacts": "$orig:x", "to_name": "daily-updates",
+               "to_kind": "room", "to_room_id": "!daily:localhost"})
+    );
+    let sent = e.transport().sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one redaction, nothing else is sent");
+    assert_eq!(sent[0].0, Dest::Room("!daily:localhost".into()));
+    assert_eq!(sent[0].1, "DELETE $orig:x [outdated, withdrawn]");
+    assert_eq!(
+        sends_left(&e, "daily-updates").await,
+        19,
+        "a delete takes one rate slot"
+    );
+    let audit = std::fs::read_to_string(d.join("audit.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "sent");
+    assert_eq!(last["kind"], "delete");
+    assert_eq!(last["redacts"], "$orig:x");
+    assert_eq!(last["event_id"], "$ev1");
+    assert_eq!(last["to"], "daily-updates");
+    assert_eq!(last["room"], true);
+    assert_eq!(last["reason_bytes"], 19);
+    assert!(!audit.contains("withdrawn"), "audit holds no reason text");
+
+    // a person's DM works the same way, without a reason
+    let r = e.handle(delete("tim", "$dm:x", None)).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.data["to_kind"], "person");
+    assert_eq!(r.data["to_mxid"], "@tim:localhost");
+    let sent = e.transport().sent.lock().unwrap().clone();
+    assert_eq!(sent[1].0, Dest::Person("@tim:localhost".into()));
+    assert_eq!(sent[1].1, "DELETE $dm:x");
+    let audit = std::fs::read_to_string(d.join("audit.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(audit.lines().last().unwrap()).unwrap();
+    assert_eq!(last["reason_bytes"], 0);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn delete_message_is_refused_outside_the_allow_list_and_audited() {
+    let (e, d) = host_with("delete-allow", InboxPolicy::default());
+    let err = |r: aqua_messenger::proto::Response| r.error.unwrap();
+    // a person or room that is not listed: the same refusal as send_message
+    let t = err(e.handle(delete("mallory", "$o:x", None)).await);
+    assert!(t.starts_with("REFUSED"), "{t}");
+    // a joined room that is not under [[rooms]]
+    e.note_joined_room("!unlisted:localhost", aqua_messenger::SeenRoom::default());
+    let t = err(e.handle(delete("!unlisted:localhost", "$o:x", None)).await);
+    assert!(t.starts_with("REFUSED"), "{t}");
+    assert!(
+        e.transport().sent.lock().unwrap().is_empty(),
+        "the transport was never asked"
+    );
+    let audit = std::fs::read_to_string(d.join("audit.jsonl")).unwrap();
+    assert_eq!(
+        audit
+            .lines()
+            .filter(|l| l.contains("send_refused") && l.contains("not_allowlisted"))
+            .count(),
+        2,
+        "{audit}"
+    );
+    // `to` is required on the host (no default recipient)
+    assert!(err(e.handle(delete("", "$o:x", None)).await).contains("needs `to`"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn delete_message_refuses_foreign_and_already_deleted_events_without_a_rate_slot() {
+    let (e, d) = host_with("delete-guards", InboxPolicy::default());
+    let err = |r: aqua_messenger::proto::Response| r.error.unwrap();
+    // someone else's message, even in a listed room
+    let t = err(e.handle(delete("daily-updates", "$foreign:x", None)).await);
+    assert!(
+        t.starts_with("NOT deleted in daily-updates: REFUSED"),
+        "{t}"
+    );
+    assert!(t.contains("not by the bridge"), "{t}");
+    // an event that is already redacted answers clearly
+    let t = err(e.handle(delete("daily-updates", "$gone:x", None)).await);
+    assert!(
+        t.starts_with("NOT deleted in daily-updates: ALREADY DELETED"),
+        "{t}"
+    );
+    // not an event id
+    for bad in ["not-an-event-id", "12", "", "$"] {
+        let t = err(e.handle(delete("tim", bad, None)).await);
+        assert!(t.contains("invalid event id"), "{bad:?}: {t}");
+    }
+    // a reason is one short line of plain text
+    let t = err(e
+        .handle(delete("tim", "$o:x", Some(&"x".repeat(501))))
+        .await);
+    assert!(t.contains("reason") && t.contains("500"), "{t}");
+    let t = err(e.handle(delete("tim", "$o:x", Some("a\nb"))).await);
+    assert!(t.contains("reason") && t.contains("one line"), "{t}");
+    // none of that took a slot, nothing was redacted, the failures are audited
+    assert_eq!(sends_left(&e, "daily-updates").await, 20);
+    assert_eq!(sends_left(&e, "tim").await, 20);
+    assert!(e.transport().sent.lock().unwrap().is_empty());
+    let audit = std::fs::read_to_string(d.join("audit.jsonl")).unwrap();
+    let failed: Vec<Value> = audit
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["event"] == "send_failed")
+        .collect();
+    assert_eq!(failed.len(), 2, "{audit}");
+    assert!(failed.iter().all(|v| v["kind"] == "delete"));
+    assert_eq!(failed[0]["redacts"], "$foreign:x");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn delete_message_shares_the_send_rate_limit() {
+    let (e, d) = host_with("delete-rate", InboxPolicy::default());
+    for i in 0..20 {
+        let r = e
+            .handle(delete("daily-updates", &format!("$o{i}:x"), None))
+            .await;
+        assert!(r.ok, "{i}: {r:?}");
+    }
+    let t = e
+        .handle(delete("daily-updates", "$o20:x", None))
+        .await
+        .error
+        .unwrap();
+    assert!(t.starts_with("RATE LIMITED"), "{t}");
+    assert_eq!(e.transport().sent.lock().unwrap().len(), 20);
+    let audit = std::fs::read_to_string(d.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("rate_limited"), "{audit}");
+    // the slots are the room's: a send into it is limited too
+    let r = e
+        .handle(Request::SendMessage {
+            to: "daily-updates".into(),
+            markdown: "x".into(),
+            origin: "t@h".into(),
+            reply_to: None,
+            mention: None,
+            thread: None,
+        })
+        .await;
+    assert!(r.error.unwrap().starts_with("RATE LIMITED"));
+    // another room or person is not
+    assert!(e.handle(delete("tim", "$o:x", None)).await.ok);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn delete_message_is_off_where_the_profile_does_not_enable_it() {
+    let (e, d) = embedded("delete-off", Mock::default());
+    let r = e.handle(delete("owner", "$o:x", None)).await;
+    assert_eq!(
+        r.error.as_deref(),
+        Some("delete_message is not enabled for this messenger")
+    );
+    assert!(e.transport().sent.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(d);
+
+    // a transport that cannot delete: refused by the default, slot released
+    let d = dir("delete-nosupport");
+    std::fs::write(d.join("allowlist.toml"), HOST_LIST).unwrap();
+    let e = Engine::new(
+        Profile::host(),
+        &d,
+        AllowList::new(d.join("allowlist.toml")),
+        NoEdit,
+    );
+    let r = e.handle(delete("tim", "$o:x", None)).await;
+    assert!(r.error.unwrap().contains("not supported"));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[tokio::test]
+async fn delete_message_through_the_mcp_tool_and_the_socket() {
+    let (e, d) = host_with("delete-mcp", InboxPolicy::default());
+    let e = Arc::new(e);
+    let desc = jsonrpc::describe(e.profile());
+    let args = json!({"to": "daily-updates", "event_id": "$orig:x", "reason": "outdated, withdrawn"});
+    let (text, is_err) = call_tool(&*e, &desc, "delete_message", &args).await;
+    assert!(!is_err, "{text}");
+    assert!(text.contains("Deleted message $orig:x"), "{text}");
+    assert!(text.contains("room daily-updates (!daily:localhost)"), "{text}");
+    assert!(text.contains("redaction event $ev1"), "{text}");
+    // refusals reach the model as errors, with the daemon's wording
+    let (text, is_err) = call_tool(
+        &*e,
+        &desc,
+        "delete_message",
+        &json!({"to": "daily-updates", "event_id": "$foreign:x"}),
+    )
+    .await;
+    assert!(is_err && text.contains("not by the bridge"), "{text}");
+    // the same op over the unix socket (what the MCP binary really uses)
+    let sock = d.join("bridge.sock");
+    let listener = server::bind_socket(&sock).unwrap();
+    let srv = tokio::spawn(server::serve(listener, e.clone()));
+    let backend = SocketBackend::new(sock, "start the bridge");
+    let (text, is_err) = call_tool(&backend, &desc, "delete_message", &json!({"to": "tim", "event_id": "$dm:x"})).await;
+    assert!(!is_err, "{text}");
+    assert!(text.contains("tim (@tim:localhost)"), "{text}");
+    srv.abort();
     let _ = std::fs::remove_dir_all(d);
 }
 

@@ -282,6 +282,18 @@ async fn execute(
                     .await
                     .map(|id| CmdOk::Sent(id.into()))
             }
+            SendKind::Delete { original, reason } => {
+                let room_id =
+                    destination_room(agent, shared, &cmd.to, None, MissingDm::Refuse).await?;
+                crate::delete::delete_own_message(
+                    agent.client(),
+                    &room_id,
+                    original,
+                    reason.as_deref(),
+                )
+                .await
+                .map(|id| CmdOk::Sent(id.to_string().into()))
+            }
             SendKind::Fetch {
                 event_id,
                 room_id,

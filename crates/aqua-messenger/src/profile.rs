@@ -20,8 +20,8 @@
 use crate::attachments::AttachmentPolicy;
 use crate::inbox::InboxPolicy;
 use crate::jsonrpc::{
-    TOOL_NAMES, T_FETCH_ATTACHMENT, T_LIST_RECIPIENTS, T_MARK_PROCESSED, T_READ_INBOX, T_SEND_FILE,
-    T_SEND_MESSAGE, T_WAIT_FOR_REPLY,
+    TOOL_NAMES, T_DELETE_MESSAGE, T_FETCH_ATTACHMENT, T_LIST_RECIPIENTS, T_MARK_PROCESSED,
+    T_READ_INBOX, T_SEND_FILE, T_SEND_MESSAGE, T_WAIT_FOR_REPLY,
 };
 
 /// Size, rate and wait limits.
@@ -85,9 +85,9 @@ impl Default for Profile {
 }
 
 impl Profile {
-    /// The host-wide "Aqua System" bridge: all six tools (`wait_for_reply`
-    /// enabled explicitly here and only here), origin tags, no default
-    /// recipient.
+    /// The host-wide "Aqua System" bridge: the six base tools
+    /// (`wait_for_reply` enabled explicitly here and only here) plus
+    /// `delete_message` (host only), origin tags, no default recipient.
     pub fn host() -> Self {
         Self {
             label: "Aqua System".into(),
@@ -102,6 +102,7 @@ impl Profile {
                 T_LIST_RECIPIENTS,
                 T_READ_INBOX,
                 T_FETCH_ATTACHMENT,
+                T_DELETE_MESSAGE,
             ],
             limits: Limits::default(),
             attachments: AttachmentPolicy::default(),
@@ -190,10 +191,24 @@ mod tests {
         let host = Profile::host();
         assert!(host.has_tool(T_WAIT_FOR_REPLY));
         // canonical order, wait_for_reply before fetch_attachment as before
-        assert_eq!(host.tools, TOOL_NAMES[..6].to_vec());
+        let mut host_tools = TOOL_NAMES[..6].to_vec();
+        host_tools.push(T_DELETE_MESSAGE);
+        assert_eq!(host.tools, host_tools);
         let opted = Profile::embedded_agent("A", "o").with_wait_for_reply();
         assert_eq!(opted.tools, TOOL_NAMES[..6].to_vec());
         assert!(!opted.without_wait_for_reply().has_tool(T_WAIT_FOR_REPLY));
+    }
+
+    #[test]
+    fn delete_message_is_host_only() {
+        assert!(Profile::host().has_tool(T_DELETE_MESSAGE));
+        assert!(!Profile::default().has_tool(T_DELETE_MESSAGE));
+        let embedded = Profile::embedded_agent("A", "owner").with_wait_for_reply();
+        assert!(!embedded.has_tool(T_DELETE_MESSAGE));
+        // it survives the inbox policy and the wait_for_reply switches
+        let host = Profile::host().without_wait_for_reply();
+        assert!(host.has_tool(T_DELETE_MESSAGE));
+        assert!(host.with_wait_for_reply().has_tool(T_DELETE_MESSAGE));
     }
 
     #[test]

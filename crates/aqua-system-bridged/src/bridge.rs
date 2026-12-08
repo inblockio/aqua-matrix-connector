@@ -38,6 +38,12 @@ pub enum SendKind {
         original: OwnedEventId,
         content: Box<RoomMessageEventContent>,
     },
+    /// Redact `original` (checked on the live Client to be a message the
+    /// bridge itself sent in the destination room) with `reason`.
+    Delete {
+        original: OwnedEventId,
+        reason: Option<String>,
+    },
     /// Download + decrypt an inbound attachment (`to` is [`Target::Nobody`]).
     Fetch {
         event_id: String,
@@ -210,6 +216,30 @@ impl Transport for QueueTransport {
                 SendKind::Edit {
                     original,
                     content: Box::new(content),
+                },
+                None,
+            )
+            .await,
+        )
+    }
+
+    /// Queue the redaction; whether `event_id` is a message the bridge itself
+    /// sent in the destination room is checked on the live Client
+    /// ([`crate::delete::delete_own_message`]), before anything is redacted.
+    async fn delete_message(
+        &self,
+        to: &Dest,
+        event_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Sent, String> {
+        let original = OwnedEventId::try_from(event_id.trim())
+            .map_err(|e| format!("invalid event id {event_id:?}: {e}"))?;
+        want_sent(
+            self.run(
+                Target::Dest(to.clone()),
+                SendKind::Delete {
+                    original,
+                    reason: crate::delete::redaction_reason(reason).map(str::to_string),
                 },
                 None,
             )
@@ -538,6 +568,48 @@ room_id = "!daily:x"
         });
         let r = e.handle(edit("$orig:x", "# Report v2")).await;
         assert_eq!(r.data, json!({"event_id": "$new:x", "replaces": "$orig:x"}));
+        loop_.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deletes_are_allow_listed_then_queued_as_deletes() {
+        let (e, mut rx) = engine_with(LIST, "delete");
+        let delete = |to: &str, event_id: &str, reason: Option<&str>| Request::DeleteMessage {
+            to: to.into(),
+            event_id: event_id.into(),
+            reason: reason.map(Into::into),
+            origin: "t@h".into(),
+        };
+        // not on the allow-list, not an event id: nothing reaches the Matrix loop
+        let r = e.handle(delete("mallory", "$o:x", None)).await;
+        assert!(r.error.unwrap().starts_with("REFUSED"));
+        let r = e.handle(delete("daily-updates", "12", None)).await;
+        assert!(r.error.unwrap().contains("invalid event id"));
+        assert!(rx.try_recv().is_err(), "nothing queued");
+        let loop_ = tokio::spawn(async move {
+            for (to, reason) in [
+                (Target::Dest(Dest::Room("!daily:x".into())), Some("outdated, withdrawn")),
+                (Target::Dest(Dest::Person("@tim:x".into())), None),
+            ] {
+                let cmd = rx.recv().await.unwrap();
+                assert_eq!(cmd.to, to);
+                let SendKind::Delete { original, reason: got } = &cmd.kind else {
+                    panic!("not a delete")
+                };
+                assert_eq!(original.as_str(), "$orig:x");
+                assert_eq!(got.as_deref(), reason);
+                let _ = cmd.done.send(Ok(CmdOk::Sent("$red:x".to_string().into())));
+            }
+        });
+        let r = e
+            .handle(delete("daily-updates", "$orig:x", Some(" outdated, withdrawn ")))
+            .await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.data["event_id"], "$red:x");
+        assert_eq!(r.data["redacts"], "$orig:x");
+        assert_eq!(r.data["to_name"], "daily-updates");
+        let r = e.handle(delete("tim", "$orig:x", None)).await;
+        assert_eq!(r.data["to_mxid"], "@tim:x");
         loop_.await.unwrap();
     }
 }

@@ -54,6 +54,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mention: Option<String>,
     },
+    /// Delete (redact) a message the bridge itself sent earlier in the
+    /// conversation `to` resolves to. Only the bridge's own events are ever
+    /// redacted. `reason` is shown to the room.
+    DeleteMessage {
+        /// Allow-list name or MXID, or a `[[rooms]]` name or room id.
+        to: String,
+        /// Event id of the message to delete (`$...`, as `send_message` returned it).
+        event_id: String,
+        /// Optional short reason, carried by the redaction (visible in the room).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        /// Short origin tag of the caller (audit only, nothing is posted).
+        #[serde(default)]
+        origin: String,
+    },
     /// Upload a local file (absolute path, read by the daemon) as an attachment.
     SendFile {
         #[serde(default)]
@@ -222,6 +237,39 @@ mod tests {
         assert!(line.contains("\"op\":\"edit_message\""));
         let back: Request = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(back, r);
+    }
+
+    #[test]
+    fn delete_message_roundtrip_matches_the_wire_contract() {
+        let wire = r##"{"op":"delete_message","to":"general-chat","event_id":"$orig:x","reason":"outdated, withdrawn","origin":"trains@nuc10"}"##;
+        let r: Request = serde_json::from_str(wire).unwrap();
+        assert_eq!(
+            r,
+            Request::DeleteMessage {
+                to: "general-chat".into(),
+                event_id: "$orig:x".into(),
+                reason: Some("outdated, withdrawn".into()),
+                origin: "trains@nuc10".into(),
+            }
+        );
+        let line = encode_line(&r);
+        assert!(line.contains("\"op\":\"delete_message\""));
+        let back: Request = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(back, r);
+        // `reason` and `origin` are optional on the wire
+        let r: Request =
+            serde_json::from_str(r##"{"op":"delete_message","to":"tim","event_id":"$o:x"}"##)
+                .unwrap();
+        assert_eq!(
+            r,
+            Request::DeleteMessage {
+                to: "tim".into(),
+                event_id: "$o:x".into(),
+                reason: None,
+                origin: String::new(),
+            }
+        );
+        assert!(!encode_line(&r).contains("reason"));
     }
 
     #[test]

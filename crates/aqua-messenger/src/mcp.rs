@@ -241,6 +241,28 @@ pub fn build_request(
                 SEND_TIMEOUT,
             )
         }
+        jsonrpc::T_DELETE_MESSAGE => {
+            // The id the model passes must be a Matrix event id: an inbox seq
+            // names somebody else's message, which is never deleted.
+            let event_id = match args.get("event_id") {
+                Some(Value::String(s)) if s.trim().starts_with('$') => s.trim().to_string(),
+                _ => {
+                    return Err(
+                        "delete_message needs `event_id`: the Matrix event id (\"$...\") that send_message returned"
+                            .into(),
+                    )
+                }
+            };
+            (
+                Request::DeleteMessage {
+                    to: str_arg(args, "to").unwrap_or("").into(),
+                    event_id,
+                    reason: str_arg(args, "reason").map(String::from),
+                    origin: origin(args),
+                },
+                SEND_TIMEOUT,
+            )
+        }
         jsonrpc::T_LIST_RECIPIENTS => (Request::ListRecipients, QUICK_TIMEOUT),
         jsonrpc::T_READ_INBOX => {
             let (mut since_seq, mut since_ts_ms) = (None, None);
@@ -369,6 +391,22 @@ pub fn render(name: &str, d: &Value, label: &str, wait: bool) -> String {
             };
             format!(
                 "Delivered to {}{} ({}) as Matrix event {}{reply}. {cursor}",
+                if room { "room " } else { "" },
+                d["to_name"].as_str().unwrap_or("?"),
+                if room {
+                    d["to_room_id"].as_str()
+                } else {
+                    d["to_mxid"].as_str()
+                }
+                .unwrap_or("?"),
+                d["event_id"].as_str().unwrap_or("?"),
+            )
+        }
+        jsonrpc::T_DELETE_MESSAGE => {
+            let room = d["to_kind"].as_str() == Some("room");
+            format!(
+                "Deleted message {} in {}{} ({}); redaction event {}.",
+                d["redacts"].as_str().unwrap_or("?"),
                 if room { "room " } else { "" },
                 d["to_name"].as_str().unwrap_or("?"),
                 if room {
@@ -551,6 +589,55 @@ mod tests {
         };
         assert_eq!(thread.as_deref(), Some("$root:x"));
         assert_eq!((reply_to, mention), (None, None));
+    }
+
+    #[test]
+    fn delete_message_builds_a_delete_request_with_an_event_id_only() {
+        let (req, _) = build_request(
+            jsonrpc::T_DELETE_MESSAGE,
+            &json!({"to": "general-chat", "event_id": " $orig:x ", "reason": " outdated "}),
+            60,
+        )
+        .unwrap();
+        let Request::DeleteMessage { to, event_id, reason, origin } = req else {
+            panic!("not a delete_message");
+        };
+        assert_eq!((to.as_str(), event_id.as_str()), ("general-chat", "$orig:x"));
+        assert_eq!(reason.as_deref(), Some("outdated"));
+        assert!(origin.contains('@'), "origin tag is cwd@host: {origin}");
+        // reason is optional, empty counts as absent
+        let (req, _) = build_request(
+            jsonrpc::T_DELETE_MESSAGE,
+            &json!({"to": "tim", "event_id": "$o:x", "reason": "  "}),
+            60,
+        )
+        .unwrap();
+        assert!(matches!(req, Request::DeleteMessage { reason: None, .. }));
+        // an event id is required, and an inbox seq is not one (inbox entries
+        // are other people's messages, which are never deleted)
+        for args in [
+            json!({"to": "tim"}),
+            json!({"to": "tim", "event_id": "12"}),
+            json!({"to": "tim", "event_id": 12}),
+            json!({"to": "tim", "event_id": "not-an-event-id"}),
+        ] {
+            let e = build_request(jsonrpc::T_DELETE_MESSAGE, &args, 60).unwrap_err();
+            assert!(e.contains("event_id"), "{args}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_delete_reports_the_redaction_and_what_it_removed() {
+        let d = json!({"event_id": "$red", "redacts": "$orig", "to_name": "general-chat",
+                       "to_kind": "room", "to_room_id": "!g:x"});
+        let t = render(jsonrpc::T_DELETE_MESSAGE, &d, "Aqua System", true);
+        assert!(t.contains("Deleted message $orig"), "{t}");
+        assert!(t.contains("room general-chat (!g:x)"), "{t}");
+        assert!(t.contains("redaction event $red"), "{t}");
+        let d = json!({"event_id": "$red", "redacts": "$orig", "to_name": "tim",
+                       "to_kind": "person", "to_mxid": "@tim:x"});
+        let t = render(jsonrpc::T_DELETE_MESSAGE, &d, "Aqua System", true);
+        assert!(t.contains("tim (@tim:x)") && !t.contains("room tim"), "{t}");
     }
 
     #[test]

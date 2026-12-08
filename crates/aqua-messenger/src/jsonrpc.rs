@@ -11,6 +11,8 @@
 //! `read_inbox`, `wait_for_reply`, `fetch_attachment`) are read-only; the
 //! send tools are not read-only, not destructive (they only add messages),
 //! not idempotent (a repeat sends twice) and open-world (they reach people).
+//! `delete_message` is the one destructive tool (a redaction cannot be undone;
+//! a repeat changes nothing more).
 //! Annotations are hints for the client's UI and permission prompts, never a
 //! security boundary: the engine enforces the policy.
 
@@ -27,9 +29,11 @@ pub const T_READ_INBOX: &str = "read_inbox";
 pub const T_WAIT_FOR_REPLY: &str = "wait_for_reply";
 pub const T_FETCH_ATTACHMENT: &str = "fetch_attachment";
 pub const T_MARK_PROCESSED: &str = "mark_processed";
+pub const T_DELETE_MESSAGE: &str = "delete_message";
 
-/// Every tool the messenger knows, in canonical order.
-pub const TOOL_NAMES: [&str; 7] = [
+/// Every tool the messenger knows, in canonical order. New tools are appended
+/// at the end, so the position of the older ones never changes.
+pub const TOOL_NAMES: [&str; 8] = [
     T_SEND_MESSAGE,
     T_SEND_FILE,
     T_LIST_RECIPIENTS,
@@ -37,6 +41,7 @@ pub const TOOL_NAMES: [&str; 7] = [
     T_WAIT_FOR_REPLY,
     T_FETCH_ATTACHMENT,
     T_MARK_PROCESSED,
+    T_DELETE_MESSAGE,
 ];
 
 /// Added to the instructions where the profile tracks processed messages.
@@ -62,12 +67,15 @@ pub fn annotations(name: &str) -> Value {
         T_WAIT_FOR_REPLY => ("Wait for reply", true, false, false),
         T_FETCH_ATTACHMENT => ("Fetch attachment", true, true, true),
         T_MARK_PROCESSED => ("Mark processed", false, true, false),
+        // a redaction reaches the room and cannot be undone; repeating it
+        // changes nothing more
+        T_DELETE_MESSAGE => ("Delete message", false, true, true),
         _ => return Value::Null,
     };
     json!({
         "title": title,
         "readOnlyHint": read_only,
-        "destructiveHint": false,
+        "destructiveHint": name == T_DELETE_MESSAGE,
         "idempotentHint": idempotent,
         "openWorldHint": open_world
     })
@@ -206,6 +214,22 @@ fn tool_def(p: &Profile, name: &str) -> Value {
                     mib(l.max_file_bytes)
                 ),
                 "inputSchema": {"type": "object", "properties": props, "required": required(vec!["path"])}
+            })
+        }
+        T_DELETE_MESSAGE => {
+            let mut props = json!({
+                "to": {"type": "string", "description": "The person (name or MXID) or group room (room name or room id) whose conversation holds the message; the same name you sent it to, see list_recipients."},
+                "event_id": {"type": "string", "description": "Matrix event id (\"$...\") of the message to delete, as returned by send_message / send_file. Only messages this identity sent can be deleted."},
+                "reason": {"type": "string", "description": "Optional short reason, one line (max 500 bytes). It is part of the redaction and visible to everyone in the conversation."}
+            });
+            from_label(&mut props);
+            json!({
+                "name": T_DELETE_MESSAGE,
+                "description": format!(
+                    "Delete (redact) one message that was sent by the \"{}\" identity itself, in an allow-listed person's DM or an allow-listed group room, by its Matrix event id. Only this identity's own messages are deleted, never anyone else's: an event sent by another user is refused even where the bridge has the power to remove it, and so is anything that is not a message; a message that is already deleted is reported as such. The deletion is visible to everyone in the conversation (with the optional reason) and cannot be undone. Delete only when {} asked for it. Same allow-list as send_message. {rate} (a delete takes one slot). Returns the redaction's event id.",
+                    p.label, p.approver
+                ),
+                "inputSchema": {"type": "object", "properties": props, "required": required(vec!["event_id"])}
             })
         }
         T_LIST_RECIPIENTS => json!({
@@ -428,7 +452,11 @@ mod tests {
         assert_eq!(d["instructions"], OLD_INSTRUCTIONS);
         let tools = list(&d);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, TOOL_NAMES[..6].to_vec());
+        // the six pre-existing tools, unchanged and in place, then the later
+        // `delete_message` (appended at the end of the canonical order)
+        let mut want = TOOL_NAMES[..6].to_vec();
+        want.push(T_DELETE_MESSAGE);
+        assert_eq!(names, want);
         for (t, old) in tools.iter().zip(OLD_DESCRIPTIONS) {
             assert_eq!(t["description"], old, "{}", t["name"]);
             assert_eq!(t["inputSchema"]["type"], "object");
@@ -473,8 +501,14 @@ mod tests {
                 ]
                 .contains(&name);
                 assert_eq!(a["readOnlyHint"], read_only, "{name}");
-                assert_eq!(a["destructiveHint"], false, "{name}");
-                if name == T_MARK_PROCESSED {
+                // only the delete tool is destructive
+                assert_eq!(a["destructiveHint"], name == T_DELETE_MESSAGE, "{name}");
+                if name == T_DELETE_MESSAGE {
+                    // a redaction in a room or DM: reaches people, repeating it
+                    // changes nothing more
+                    assert_eq!(a["openWorldHint"], true, "{name}");
+                    assert_eq!(a["idempotentHint"], true, "{name}");
+                } else if name == T_MARK_PROCESSED {
                     // a local state change: idempotent (first mark wins), closed-world
                     assert_eq!(a["openWorldHint"], false, "{name}");
                     assert_eq!(a["idempotentHint"], true, "{name}");
@@ -520,6 +554,49 @@ mod tests {
                     .unwrap()
                     .contains(&json!("thread")));
             }
+        }
+    }
+
+    #[test]
+    fn delete_message_is_a_host_tool_that_says_only_when_the_approver_asked() {
+        let d = host();
+        assert!(desc_has_tool(&d, T_DELETE_MESSAGE));
+        let del = list(&d)
+            .into_iter()
+            .find(|t| t["name"] == T_DELETE_MESSAGE)
+            .unwrap();
+        let text = del["description"].as_str().unwrap();
+        assert!(
+            text.contains("Delete only when Tim asked for it"),
+            "{text}"
+        );
+        assert!(text.contains("sent by the \"Aqua System\" identity itself"), "{text}");
+        assert!(text.contains("never anyone else's"), "{text}");
+        assert!(text.contains("Rate-limited per person/room (20 per 10 minutes)"), "{text}");
+        assert_eq!(
+            del["inputSchema"]["required"],
+            json!(["to", "event_id"])
+        );
+        let props = &del["inputSchema"]["properties"];
+        for k in ["to", "event_id", "reason", "from_label"] {
+            assert!(props[k].is_object(), "{k}");
+        }
+        assert_eq!(del["annotations"]["title"], "Delete message");
+        // the instructions of the host are unchanged by the new tool
+        assert_eq!(d["instructions"], OLD_INSTRUCTIONS);
+    }
+
+    #[test]
+    fn delete_message_is_off_for_embedded_and_default_profiles() {
+        for p in [
+            Profile::default(),
+            Profile::embedded_agent("Marina", "owner"),
+            Profile::embedded_agent("Marina", "owner").with_wait_for_reply(),
+        ] {
+            assert!(!p.has_tool(T_DELETE_MESSAGE));
+            let d = describe(&p);
+            assert!(!desc_has_tool(&d, T_DELETE_MESSAGE));
+            assert!(!d.to_string().contains("delete_message"), "no mention at all");
         }
     }
 
