@@ -25,6 +25,7 @@
 #![recursion_limit = "256"]
 
 mod bridge;
+mod delete;
 mod edit;
 mod matrix;
 
