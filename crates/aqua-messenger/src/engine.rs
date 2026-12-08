@@ -1290,9 +1290,9 @@ impl<T: Transport> Engine<T> {
         if let Err(wait) = self.rate.lock().unwrap().try_acquire(&key, Instant::now()) {
             self.audit(json!({"event": "send_refused", "reason": "rate_limited", "to": name, "origin": origin}));
             return Response::err(format!(
-                "RATE LIMITED: {} messages per {} minutes to {name} already used; next slot in {}s. Batch your updates into fewer messages.",
+                "RATE LIMITED: {} messages per {} to {name} already used; next slot in {}s. Batch your updates into fewer messages.",
                 l.rate_count,
-                l.rate_window_secs / 60,
+                l.format_rate_window(),
                 wait.as_secs() + 1
             ));
         }
