@@ -23,8 +23,7 @@ license = "Apache-2.0"
 repository = "https://github.com/inblockio/aqua-matrix-agent"
 
 # Single source of truth for dependency versions. Path deps here resolve
-# relative to THIS file (the workspace root), so the siwx-oidc sibling keeps
-# its short `../siwx-oidc/...` path regardless of how deep a member crate is.
+# relative to THIS file (the workspace root).
 [workspace.dependencies]
 aqua-matrix-agent = { path = "crates/aqua-matrix-agent" }
 aqua-matrix-relay = { path = "crates/aqua-matrix-relay" }
@@ -36,7 +35,12 @@ aqua-system-bridge = { path = "crates/aqua-system-bridge" }
 aqua-messenger = { path = "crates/aqua-messenger" }
 aqua-messenger-matrix = { path = "crates/aqua-messenger-matrix" }
 
-siwx-oidc-auth = { path = "../siwx-oidc/siwx-oidc-auth" }
+# Pinned by commit to the rev aqua-suite and aqua-node already lock
+# (a6008d94, aqua-auth v0.9.1), so a crate that links this one and
+# siwx-oidc-auth through another path builds one copy. A path dep on a
+# sibling checkout cannot be followed from a git dependency, which is how
+# aqua-suite consumes this workspace (aqua-suite #10).
+siwx-oidc-auth = { git = "https://github.com/inblockio/siwx-oidc", rev = "a6008d94d269e39cd80b5adb64d88e59a113ee4a" }
 # `experimental-send-custom-to-device` gates `Encryption::encrypt_and_send_raw_to_device`,
 # which the call-media interop (`rtc_keys.rs`) uses to Olm-encrypt the custom
 # `io.element.call.encryption_keys` to-device event Element Call expects.
