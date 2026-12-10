@@ -157,7 +157,7 @@ So practical operation preserves identity completely, and even multi-day downtim
 | `did` | Required by the refresh-grant call (siwx-oidc signature: `refresh(server, client_id, refresh_token, did)`). |
 | `user_id` / `device_id` | `user_id` is server-assigned; `device_id` is the stable id we pin (`AQUA_…` or an explicit `AGENT_DEVICE_ID`). Both are checked against `/whoami` to detect drift and against the effective id to drive the migration guard; required for `restore_session`. |
 
-**Upstream dependency:** this design relies on `siwx-oidc-auth` shipping `AuthTokens.refresh_token` and `siwx_oidc_auth::refresh(...)`. Since commit `ab3ad3f` of the siwx-oidc repo these are available; we depend via `path = "../siwx-oidc/siwx-oidc-auth"` (sibling checkout) rather than a pinned git rev, because the newer commit's workspace also requires the `aqua-auth` crate at `../../aqua-auth` which cargo cannot fetch through a single git dep. To set up a fresh dev host: `git clone https://github.com/inblockio/siwx-oidc.git && git clone https://github.com/inblockio/aqua-auth.git` alongside this repo.
+**Upstream dependency:** this design relies on `siwx-oidc-auth` shipping `AuthTokens.refresh_token` and `siwx_oidc_auth::refresh(...)`. Since commit `ab3ad3f` of the siwx-oidc repo these are available; we depend on it as a git dependency pinned by rev (`a6008d94`, the rev aqua-suite and aqua-node lock). That was not possible while siwx-oidc-auth reached `aqua-auth` by a relative path; it now takes `aqua-auth` by git tag (v0.9.1), so no sibling checkout is needed (9 Dec 2026, for aqua-suite #10).
 
 ### Secondary devices of one identity
 

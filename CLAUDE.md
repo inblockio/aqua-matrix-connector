@@ -244,8 +244,7 @@ Edit skills in `Skills/`. Do not duplicate content into `.claude/skills/`. When 
 
 | Repo | Purpose |
 |---|---|
-| `../siwx-oidc/` | CAIP-122 OIDC provider. Path-dep source of `siwx-oidc-auth` (see Cargo.toml). |
-| `../aqua-auth/` | Workspace member of `../siwx-oidc/`. Must be checked out as a sibling for `cargo build` to resolve `siwx-oidc-auth`'s `path = "../../aqua-auth"` dep. |
+| `../siwx-oidc/` | CAIP-122 OIDC provider. `siwx-oidc-auth` is a **git** dependency pinned by rev (see Cargo.toml), so no sibling checkout is needed to build. |
 | `../siwx-oidc-matrix-server/` | Docker Compose stack (Synapse + siwx-oidc + Element Web) |
 | `../aqua-agents/` | The **agents half** (backends `aqua-matrix-template`/`-claude-p` + `types`/`instances`/`Dockerfile`/`build-image.sh`). Path-deps this connector's crates (`../aqua-matrix-agent/crates/...`); build with `cargo build` from there. |
 
