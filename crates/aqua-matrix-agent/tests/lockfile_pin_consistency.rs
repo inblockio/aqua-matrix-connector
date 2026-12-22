@@ -1,10 +1,13 @@
-//! Guards against Cargo.lock drifting from `Cargo.toml` / `../siwx-oidc/siwx-oidc-auth/Cargo.toml`
-//! (which breaks `cargo build --workspace --locked`) or resolving duplicate `aqua-auth` copies.
+//! Guards against Cargo.lock drifting from workspace `Cargo.toml` / train pins
+//! (which breaks `cargo build --workspace --locked`), regressing `siwx-oidc-auth`
+//! back to a sibling `path` dependency, or resolving duplicate `aqua-auth` copies.
 
 use std::path::{Path, PathBuf};
 
 const EXPECTED_AQUA_AUTH_SOURCE: &str =
     "git+https://github.com/inblockio/aqua-auth?tag=v0.9.1#a5c4205b2242ddf157c4c47cadb15cf38da9e508";
+const EXPECTED_SIWX_OIDC_SOURCE: &str =
+    "git+https://github.com/inblockio/siwx-oidc?rev=a6008d94d269e39cd80b5adb64d88e59a113ee4a#a6008d94d269e39cd80b5adb64d88e59a113ee4a";
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -12,6 +15,10 @@ fn workspace_root() -> PathBuf {
         .and_then(|p| p.parent())
         .expect("crates/aqua-matrix-agent must sit two directories below the workspace root")
         .to_path_buf()
+}
+
+fn is_40_hex(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn check_aqua_auth_manifest_dep(
@@ -38,7 +45,7 @@ fn check_aqua_auth_manifest_dep(
         ));
     }
     let commit = &locked_source[expected_prefix.len()..];
-    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_40_hex(commit) {
         return Err(format!(
             "Cargo.lock aqua-auth source `{locked_source}` does not end with a 40-hex commit hash"
         ));
@@ -46,11 +53,52 @@ fn check_aqua_auth_manifest_dep(
     Ok(())
 }
 
-fn verify_aqua_auth_lock_consistency(
+fn check_siwx_oidc_manifest_dep(
+    manifest_label: &str,
+    dep: &toml::Value,
+    locked_source: &str,
+) -> Result<(), String> {
+    let table = dep
+        .as_table()
+        .ok_or_else(|| format!("{manifest_label}: siwx-oidc-auth dependency must be a table"))?;
+    if table.contains_key("path") {
+        return Err(format!(
+            "{manifest_label}: siwx-oidc-auth must be a git pin, not a sibling path dependency"
+        ));
+    }
+    let git = table
+        .get("git")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| format!("{manifest_label}: siwx-oidc-auth dependency is missing `git`"))?;
+    if !git.starts_with("https://") {
+        return Err(format!(
+            "{manifest_label}: siwx-oidc-auth `git` URL `{git}` must use `https://`"
+        ));
+    }
+    let rev = table
+        .get("rev")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| format!("{manifest_label}: siwx-oidc-auth dependency is missing `rev`"))?;
+    if !is_40_hex(rev) {
+        return Err(format!(
+            "{manifest_label}: siwx-oidc-auth `rev` `{rev}` must be a full 40-hex commit hash"
+        ));
+    }
+
+    let expected_source = format!("git+{git}?rev={rev}#{rev}");
+    if locked_source != expected_source {
+        return Err(format!(
+            "{manifest_label} expects `{expected_source}`, but Cargo.lock pins `{locked_source}`"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_lock_pin_consistency(
     lock_toml: &str,
     workspace_cargo_toml: &str,
-    sibling_manifest_toml: &str,
-    expected_source: &str,
+    expected_aqua_auth_source: &str,
+    expected_siwx_oidc_source: &str,
 ) -> Result<(), String> {
     let lock: toml::Value =
         toml::from_str(lock_toml).map_err(|e| format!("failed to parse Cargo.lock: {e}"))?;
@@ -70,37 +118,35 @@ fn verify_aqua_auth_lock_consistency(
         ));
     }
 
-    let locked_source = aqua_auth_pkgs[0]
+    let aqua_auth_source = aqua_auth_pkgs[0]
         .get("source")
         .and_then(toml::Value::as_str)
         .ok_or_else(|| "Cargo.lock aqua-auth entry is missing `source`".to_string())?;
-    if locked_source != expected_source {
+    if aqua_auth_source != expected_aqua_auth_source {
         return Err(format!(
-            "Cargo.lock aqua-auth source `{locked_source}` does not match expected `{expected_source}`"
+            "Cargo.lock aqua-auth source `{aqua_auth_source}` does not match expected `{expected_aqua_auth_source}`"
         ));
     }
 
-    let sibling: toml::Value = toml::from_str(sibling_manifest_toml)
-        .map_err(|e| format!("failed to parse siwx-oidc-auth Cargo.toml: {e}"))?;
-    let sibling_dep = sibling
-        .get("dependencies")
-        .and_then(|d| d.get("aqua-auth"))
-        .ok_or_else(|| "siwx-oidc-auth Cargo.toml missing [dependencies].aqua-auth".to_string())?;
-    check_aqua_auth_manifest_dep("siwx-oidc-auth/Cargo.toml", sibling_dep, locked_source)?;
-
     let root_manifest: toml::Value = toml::from_str(workspace_cargo_toml)
         .map_err(|e| format!("failed to parse workspace Cargo.toml: {e}"))?;
-    if let Some(ws_dep) = root_manifest
+    let ws_deps = root_manifest
         .get("workspace")
-        .and_then(|w| w.get("dependencies"))
-        .and_then(|d| d.get("aqua-auth"))
-    {
+        .and_then(|w| w.get("dependencies"));
+
+    if let Some(ws_dep) = ws_deps.and_then(|d| d.get("aqua-auth")) {
         check_aqua_auth_manifest_dep(
             "workspace Cargo.toml [workspace.dependencies]",
             ws_dep,
-            locked_source,
+            aqua_auth_source,
         )?;
     }
+
+    let siwx_ws_dep = ws_deps
+        .and_then(|d| d.get("siwx-oidc-auth"))
+        .ok_or_else(|| {
+            "workspace Cargo.toml missing [workspace.dependencies].siwx-oidc-auth".to_string()
+        })?;
 
     let siwx_pkgs: Vec<&toml::Value> = packages
         .iter()
@@ -112,6 +158,23 @@ fn verify_aqua_auth_lock_consistency(
             siwx_pkgs.len()
         ));
     }
+
+    let siwx_source = siwx_pkgs[0]
+        .get("source")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| "Cargo.lock siwx-oidc-auth entry is missing `source`".to_string())?;
+    if siwx_source != expected_siwx_oidc_source {
+        return Err(format!(
+            "Cargo.lock siwx-oidc-auth source `{siwx_source}` does not match expected `{expected_siwx_oidc_source}`"
+        ));
+    }
+
+    check_siwx_oidc_manifest_dep(
+        "workspace Cargo.toml [workspace.dependencies]",
+        siwx_ws_dep,
+        siwx_source,
+    )?;
+
     let siwx_deps = siwx_pkgs[0]
         .get("dependencies")
         .and_then(toml::Value::as_array)
@@ -129,39 +192,20 @@ fn verify_aqua_auth_lock_consistency(
 }
 
 #[test]
-fn workspace_cargo_lock_matches_train_and_siwx_oidc_sibling() {
+fn workspace_cargo_lock_matches_train_and_siwx_oidc_git_pin() {
     let root = workspace_root();
     let workspace_toml_text = std::fs::read_to_string(root.join("Cargo.toml"))
         .expect("read workspace Cargo.toml");
     let lock_text = std::fs::read_to_string(root.join("Cargo.lock"))
         .expect("read workspace Cargo.lock");
 
-    let workspace_toml: toml::Value =
-        toml::from_str(&workspace_toml_text).expect("parse workspace Cargo.toml");
-    let sibling_rel = workspace_toml
-        .get("workspace")
-        .and_then(|w| w.get("dependencies"))
-        .and_then(|d| d.get("siwx-oidc-auth"))
-        .and_then(|s| s.get("path"))
-        .and_then(toml::Value::as_str)
-        .expect("workspace Cargo.toml must declare siwx-oidc-auth path dependency");
-
-    let sibling_manifest_path = root.join(sibling_rel).join("Cargo.toml");
-    assert!(
-        sibling_manifest_path.is_file(),
-        "sibling manifest missing at {}",
-        sibling_manifest_path.display()
-    );
-    let sibling_toml_text = std::fs::read_to_string(&sibling_manifest_path)
-        .expect("read sibling siwx-oidc-auth Cargo.toml");
-
-    verify_aqua_auth_lock_consistency(
+    verify_lock_pin_consistency(
         &lock_text,
         &workspace_toml_text,
-        &sibling_toml_text,
         EXPECTED_AQUA_AUTH_SOURCE,
+        EXPECTED_SIWX_OIDC_SOURCE,
     )
-    .expect("Cargo.lock aqua-auth pin must be unique and consistent with train & sibling");
+    .expect("Cargo.lock aqua-auth and siwx-oidc-auth pins must be unique and consistent with workspace Cargo.toml");
 }
 
 #[test]
@@ -180,24 +224,53 @@ source = "git+ssh://git@github.com/inblockio/aqua-auth?tag=v0.0.1#11111111111111
 [[package]]
 name = "siwx-oidc-auth"
 version = "0.2.0"
+source = "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222"
 dependencies = ["aqua-auth"]
 "#;
-    let sibling = r#"
-[dependencies]
-aqua-auth = { git = "https://github.com/inblockio/aqua-auth", tag = "v0.0.1" }
+    let manifest = r#"
+[workspace.dependencies]
+siwx-oidc-auth = { git = "https://github.com/inblockio/siwx-oidc", rev = "2222222222222222222222222222222222222222" }
 "#;
-    let err = verify_aqua_auth_lock_consistency(
+    let err = verify_lock_pin_consistency(
         dup_lock,
-        "[workspace]\n",
-        sibling,
+        manifest,
         "git+https://github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111111111111111111111111111",
+        "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222",
     )
     .unwrap_err();
     assert!(err.contains("expected exactly 1 aqua-auth entry"), "{err}");
 }
 
 #[test]
-fn validator_rejects_tag_drift_between_lock_and_sibling() {
+fn validator_rejects_siwx_oidc_path_dependency() {
+    let lock = r#"
+[[package]]
+name = "aqua-auth"
+version = "0.9.0"
+source = "git+https://github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111111111111111111111111111"
+
+[[package]]
+name = "siwx-oidc-auth"
+version = "0.2.0"
+source = "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222"
+dependencies = ["aqua-auth"]
+"#;
+    let path_manifest = r#"
+[workspace.dependencies]
+siwx-oidc-auth = { path = "../siwx-oidc/siwx-oidc-auth" }
+"#;
+    let err = verify_lock_pin_consistency(
+        lock,
+        path_manifest,
+        "git+https://github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111111111111111111111111111",
+        "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222",
+    )
+    .unwrap_err();
+    assert!(err.contains("not a sibling path dependency"), "{err}");
+}
+
+#[test]
+fn validator_rejects_siwx_oidc_rev_drift_between_lock_and_manifest() {
     let stale_lock = r#"
 [[package]]
 name = "aqua-auth"
@@ -207,20 +280,56 @@ source = "git+https://github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111
 [[package]]
 name = "siwx-oidc-auth"
 version = "0.2.0"
+source = "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222"
 dependencies = ["aqua-auth"]
 "#;
-    let bumped_sibling = r#"
-[dependencies]
-aqua-auth = { git = "https://github.com/inblockio/aqua-auth", tag = "v0.0.2" }
+    let bumped_manifest = r#"
+[workspace.dependencies]
+siwx-oidc-auth = { git = "https://github.com/inblockio/siwx-oidc", rev = "3333333333333333333333333333333333333333" }
 "#;
-    let err = verify_aqua_auth_lock_consistency(
+    let err = verify_lock_pin_consistency(
         stale_lock,
-        "[workspace]\n",
-        bumped_sibling,
+        bumped_manifest,
         "git+https://github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111111111111111111111111111",
+        "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222",
     )
     .unwrap_err();
-    assert!(err.contains("expects `git+https://github.com/inblockio/aqua-auth?tag=v0.0.2#"), "{err}");
+    assert!(
+        err.contains("expects `git+https://github.com/inblockio/siwx-oidc?rev=3333333333333333333333333333333333333333#"),
+        "{err}"
+    );
+}
+
+#[test]
+fn validator_rejects_aqua_auth_tag_drift_in_workspace_manifest() {
+    let stale_lock = r#"
+[[package]]
+name = "aqua-auth"
+version = "0.9.0"
+source = "git+https://github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111111111111111111111111111"
+
+[[package]]
+name = "siwx-oidc-auth"
+version = "0.2.0"
+source = "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222"
+dependencies = ["aqua-auth"]
+"#;
+    let bumped_manifest = r#"
+[workspace.dependencies]
+aqua-auth = { git = "https://github.com/inblockio/aqua-auth", tag = "v0.0.2" }
+siwx-oidc-auth = { git = "https://github.com/inblockio/siwx-oidc", rev = "2222222222222222222222222222222222222222" }
+"#;
+    let err = verify_lock_pin_consistency(
+        stale_lock,
+        bumped_manifest,
+        "git+https://github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111111111111111111111111111",
+        "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("expects `git+https://github.com/inblockio/aqua-auth?tag=v0.0.2#"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -234,18 +343,45 @@ source = "git+ssh://git@github.com/inblockio/aqua-auth?tag=v0.0.1#11111111111111
 [[package]]
 name = "siwx-oidc-auth"
 version = "0.2.0"
+source = "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222"
 dependencies = ["aqua-auth"]
 "#;
-    let sibling = r#"
-[dependencies]
+    let manifest = r#"
+[workspace.dependencies]
 aqua-auth = { git = "https://github.com/inblockio/aqua-auth", tag = "v0.0.1" }
+siwx-oidc-auth = { git = "https://github.com/inblockio/siwx-oidc", rev = "2222222222222222222222222222222222222222" }
 "#;
-    let err = verify_aqua_auth_lock_consistency(
+    let err = verify_lock_pin_consistency(
         ssh_lock,
-        "[workspace]\n",
-        sibling,
+        manifest,
         "git+ssh://git@github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111111111111111111111111111",
+        "git+https://github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222",
     )
     .unwrap_err();
     assert!(err.contains("expects `git+https://"), "{err}");
+
+    let ssh_siwx_lock = r#"
+[[package]]
+name = "aqua-auth"
+version = "0.9.0"
+source = "git+https://github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111111111111111111111111111"
+
+[[package]]
+name = "siwx-oidc-auth"
+version = "0.2.0"
+source = "git+ssh://git@github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222"
+dependencies = ["aqua-auth"]
+"#;
+    let ssh_siwx_manifest = r#"
+[workspace.dependencies]
+siwx-oidc-auth = { git = "ssh://git@github.com/inblockio/siwx-oidc", rev = "2222222222222222222222222222222222222222" }
+"#;
+    let err = verify_lock_pin_consistency(
+        ssh_siwx_lock,
+        ssh_siwx_manifest,
+        "git+https://github.com/inblockio/aqua-auth?tag=v0.0.1#1111111111111111111111111111111111111111",
+        "git+ssh://git@github.com/inblockio/siwx-oidc?rev=2222222222222222222222222222222222222222#2222222222222222222222222222222222222222",
+    )
+    .unwrap_err();
+    assert!(err.contains("must use `https://`"), "{err}");
 }
