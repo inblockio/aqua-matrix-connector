@@ -3902,6 +3902,7 @@ checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 [[package]]
 name = "siwx-oidc-auth"
 version = "0.2.0"
+source = "git+https://github.com/inblockio/siwx-oidc?rev=a6008d94d269e39cd80b5adb64d88e59a113ee4a#a6008d94d269e39cd80b5adb64d88e59a113ee4a"
 dependencies = [
  "anyhow",
  "aqua-auth",
