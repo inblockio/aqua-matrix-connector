@@ -128,7 +128,12 @@ pub trait Transport: Send + Sync + 'static {
     async fn fetch(&self, req: FetchRequest) -> Result<Fetched, String>;
     /// Send `markdown` to `to` as one event that @mentions `mention` (a
     /// socket field, no MCP parameter). Default: not supported.
-    async fn send_mention(&self, to: &Dest, markdown: &str, mention: &Mention) -> Result<Sent, String> {
+    async fn send_mention(
+        &self,
+        to: &Dest,
+        markdown: &str,
+        mention: &Mention,
+    ) -> Result<Sent, String> {
         let _ = (to, markdown, mention);
         Err("mentions are not supported by this messenger".into())
     }
@@ -200,6 +205,23 @@ pub struct SeenRoom {
     pub display_name: Option<String>,
     pub joined_members: u64,
     pub is_direct: bool,
+}
+
+/// The accounts joined or invited to a room, as the server listed them, and
+/// when that read began.
+#[derive(Debug, Clone, PartialEq)]
+struct MemberList {
+    ids: Vec<String>,
+    at_ms: u64,
+}
+
+/// Member lists by room. An entry without a list is a read that is running or
+/// has failed. `ticket` numbers the reads, so that one that finishes late
+/// never overwrites the answer of a newer one.
+#[derive(Default)]
+struct Members {
+    ticket: u64,
+    rooms: BTreeMap<String, (u64, Option<MemberList>)>,
 }
 
 /// How an inbound message is recorded (see [`Engine::classify_inbound`]).
@@ -332,6 +354,7 @@ pub struct Engine<T: Transport> {
     dropped: Mutex<HashSet<String>>,
     /// Joined rooms as of the last connect (room id -> info).
     joined_rooms: Mutex<BTreeMap<String, SeenRoom>>,
+    members: Mutex<Members>,
     attachments: AttachmentStore,
     /// Serialises fetches so two callers asking for the same entry do not
     /// download it twice.
@@ -359,6 +382,7 @@ impl<T: Transport> Engine<T> {
             status: Mutex::new(Status::default()),
             dropped: Mutex::new(HashSet::new()),
             joined_rooms: Mutex::new(BTreeMap::new()),
+            members: Mutex::new(Members::default()),
             attachments: AttachmentStore::new(state_dir.join("attachments")),
             fetch_lock: tokio::sync::Mutex::new(()),
             transport,
@@ -421,6 +445,54 @@ impl<T: Transport> Engine<T> {
             .lock()
             .unwrap()
             .insert(room_id.to_string(), seen);
+    }
+
+    /// Read the member list of `room_id` with `read` (`None`: it failed).
+    /// From the first moment until `read` has answered, and after a failure,
+    /// `list_recipients` reports the room's `members` as `null`; so it does
+    /// if this future is dropped. Of two overlapping reads only the one that
+    /// began last counts.
+    pub async fn read_members(
+        &self,
+        room_id: &str,
+        read: impl std::future::Future<Output = Option<Vec<String>>>,
+    ) {
+        let ticket = {
+            let mut m = self.members.lock().unwrap();
+            m.ticket += 1;
+            let ticket = m.ticket;
+            m.rooms.insert(room_id.to_string(), (ticket, None));
+            ticket
+        };
+        let at_ms = crate::inbox::now_ms();
+        let Some(mut ids) = read.await else {
+            return;
+        };
+        ids.sort();
+        ids.dedup();
+        if let Some(entry) = self.members.lock().unwrap().rooms.get_mut(room_id) {
+            if entry.0 == ticket {
+                entry.1 = Some(MemberList { ids, at_ms });
+            }
+        }
+    }
+
+    /// Drop what is known about the members of `room_id`.
+    pub fn forget_members(&self, room_id: &str) {
+        self.members.lock().unwrap().rooms.remove(room_id);
+    }
+
+    /// Drop every member list: nothing watches the rooms any more.
+    pub fn forget_all_members(&self) {
+        self.members.lock().unwrap().rooms.clear();
+    }
+
+    /// Whether a complete member list of `room_id` is held.
+    pub fn has_members(&self, room_id: &str) -> bool {
+        matches!(
+            self.members.lock().unwrap().rooms.get(room_id),
+            Some((_, Some(_)))
+        )
     }
 
     /// Joined-member count of `room_id` as of the last snapshot.
@@ -796,8 +868,15 @@ impl<T: Transport> Engine<T> {
                         mention,
                     },
                 };
-                self.send(&to, out, &origin, reply_to.as_deref(), thread.as_deref(), info)
-                    .await
+                self.send(
+                    &to,
+                    out,
+                    &origin,
+                    reply_to.as_deref(),
+                    thread.as_deref(),
+                    info,
+                )
+                .await
             }
             Request::SendFile {
                 to,
@@ -956,7 +1035,8 @@ impl<T: Transport> Engine<T> {
                     Ok(m) => m,
                     Err(e) => return Response::err(e),
                 };
-                let mut info = json!({"kind": "edit", "bytes": markdown.len(), "replaces": original});
+                let mut info =
+                    json!({"kind": "edit", "bytes": markdown.len(), "replaces": original});
                 if let Some(m) = &mention {
                     info["mention"] = json!(m.display);
                 }
@@ -1199,11 +1279,15 @@ impl<T: Transport> Engine<T> {
             .map(|r| json!({"name": r.name, "mxid": r.mxid, "note": r.note, "sends_left_in_window": rate.remaining(&r.mxid, now)}))
             .collect();
         let joined = self.joined_rooms.lock().unwrap();
+        let members = self.members.lock().unwrap();
         let rooms: Vec<_> = allow
             .rooms()
             .iter()
             .map(|r| {
                 let seen = joined.get(&r.room_id);
+                let list = seen
+                    .and_then(|_| members.rooms.get(&r.room_id))
+                    .and_then(|(_, list)| list.as_ref());
                 json!({
                     "name": r.name,
                     "room_id": r.room_id,
@@ -1211,6 +1295,8 @@ impl<T: Transport> Engine<T> {
                     "joined": seen.is_some(),
                     "display_name": seen.and_then(|s| s.display_name.clone()),
                     "joined_members": seen.map(|s| s.joined_members),
+                    "members": list.map(|l| &l.ids),
+                    "members_at_ms": list.map(|l| l.at_ms),
                     "sends_left_in_window": rate.remaining(&r.room_id, now),
                 })
             })

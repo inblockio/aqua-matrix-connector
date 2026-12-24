@@ -6,6 +6,14 @@
 //! entry; an edit is recorded with its new text and the event it edits. Also:
 //! the joined-room survey the engine uses for `list_recipients` and the
 //! group-room check.
+//!
+//! **Members of listed rooms.** The list is read from the server, never from
+//! the local store, at connect and on every membership event. The order with
+//! messages rests on matrix-sdk: one sync loop runs the handlers of one event
+//! to their end before it takes the next event, and the membership handler
+//! awaits its read. So a message that follows a membership change is delivered
+//! only after the list was read again (or is `null`). Backfill, which reads
+//! history outside that loop, reads the lists again after the history.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,20 +28,24 @@ use matrix_sdk::{
     event_handler::EventHandlerHandle,
     room::{MessagesOptions, Room},
     ruma::{
-        api::client::receipt::create_receipt::v3::ReceiptType,
+        api::client::{membership::get_member_events, receipt::create_receipt::v3::ReceiptType},
         events::{
             receipt::ReceiptThread,
+            room::member::{RoomMemberEvent, SyncRoomMemberEvent},
             room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
             AnySyncMessageLikeEvent, AnySyncTimelineEvent,
         },
-        UInt,
+        serde::Raw,
+        UInt, UserId,
     },
-    RoomMemberships,
+    Client, RoomMemberships, RoomState,
 };
 
 /// Per-room history scanned by [`backfill`].
 pub const BACKFILL_LIMIT: u32 = 30;
 pub const BACKFILL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on one member-list read; it holds up the sync loop.
+pub const MEMBERS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// `(kind, body, filename)` of a message.
 pub fn describe_msgtype(msgtype: &MessageType) -> (&'static str, String, Option<String>) {
@@ -122,6 +134,74 @@ pub async fn joined_member_count(room: &Room) -> u64 {
             room.joined_members_count()
         }
     }
+}
+
+/// The accounts joined or invited, from a `/members` answer. `None` unless
+/// every entry can be read and `own` is among the joined ones: never a part.
+fn member_ids(chunk: &[Raw<RoomMemberEvent>], own: &UserId) -> Option<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut own_joined = false;
+    for raw in chunk {
+        let ev = raw.deserialize().ok()?;
+        match ev.membership() {
+            MembershipState::Join => own_joined |= ev.state_key() == own,
+            MembershipState::Invite => {}
+            _ => continue,
+        }
+        ids.push(ev.state_key().to_string());
+    }
+    own_joined.then_some(ids)
+}
+
+/// Ask the server who is in `room`. `matrix_sdk::Room::members` is not used:
+/// it answers from the local store once that was filled.
+async fn server_members(room: &Room) -> Option<Vec<String>> {
+    let request = get_member_events::v3::Request::new(room.room_id().to_owned());
+    let client = room.client();
+    match tokio::time::timeout(MEMBERS_TIMEOUT, async { client.send(request).await }).await {
+        Ok(Ok(response)) => member_ids(&response.chunk, room.own_user_id()),
+        Ok(Err(e)) => {
+            tracing::warn!(room = %room.room_id(), "member list unavailable: {e:#}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(room = %room.room_id(), "member list read timed out");
+            None
+        }
+    }
+}
+
+/// Read the member list of `room` again if it is a listed room.
+pub async fn read_listed_members<T: Transport>(engine: &Engine<T>, room: &Room) {
+    let room_id = room.room_id().as_str();
+    if engine.with_allow(|a| a.is_listed_room(room_id)) {
+        engine.read_members(room_id, server_members(room)).await;
+    }
+}
+
+/// Read the list of every joined listed room (after a connect).
+async fn read_all_listed_members<T: Transport>(client: &Client, engine: &Engine<T>) {
+    for room in client.joined_rooms() {
+        read_listed_members(engine, &room).await;
+    }
+}
+
+/// Register the membership handler on `client`: any change drops the room's
+/// list, and a listed room's list is read again before the sync loop goes on.
+/// The caller removes the handle like that of [`register_message_handler`].
+pub fn register_member_handler<T: Transport>(
+    client: &Client,
+    engine: Arc<Engine<T>>,
+) -> EventHandlerHandle {
+    client.add_event_handler(move |_: SyncRoomMemberEvent, room: Room| {
+        let engine = engine.clone();
+        async move {
+            engine.forget_members(room.room_id().as_str());
+            if room.state() == RoomState::Joined {
+                read_listed_members(&engine, &room).await;
+            }
+        }
+    })
 }
 
 /// Members of `room` that count toward "is this a DM": the joined members
@@ -334,28 +414,33 @@ pub fn register_message_handler<T: Transport>(
     agent: &AgentClient,
     engine: Arc<Engine<T>>,
 ) -> EventHandlerHandle {
-    let own = agent.user_id().to_string();
-    agent
-        .client()
-        .add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room| {
-            let engine = engine.clone();
-            let own = own.clone();
-            async move {
-                let group = is_group(&engine, &room).await;
-                if ingest_event(&engine, &own, &ev, room.room_id().as_str(), group) {
-                    let event_id = ev.event_id.clone();
-                    tokio::spawn(async move {
-                        let _ = room
-                            .send_single_receipt(
-                                ReceiptType::Read,
-                                ReceiptThread::Unthreaded,
-                                event_id,
-                            )
-                            .await;
-                    });
-                }
+    message_handler(agent.client(), agent.user_id().to_string(), engine)
+}
+
+fn message_handler<T: Transport>(
+    client: &Client,
+    own: String,
+    engine: Arc<Engine<T>>,
+) -> EventHandlerHandle {
+    client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent, room: Room| {
+        let engine = engine.clone();
+        let own = own.clone();
+        async move {
+            // listed since the last read, or the last read failed
+            if !engine.has_members(room.room_id().as_str()) {
+                read_listed_members(&engine, &room).await;
             }
-        })
+            let group = is_group(&engine, &room).await;
+            if ingest_event(&engine, &own, &ev, room.room_id().as_str(), group) {
+                let event_id = ev.event_id.clone();
+                tokio::spawn(async move {
+                    let _ = room
+                        .send_single_receipt(ReceiptType::Read, ReceiptThread::Unthreaded, event_id)
+                        .await;
+                });
+            }
+        }
+    })
 }
 
 /// Scan recent history of every joined room and ingest what the handler-less
@@ -363,10 +448,14 @@ pub fn register_message_handler<T: Transport>(
 /// a no-op. Returns how many were added.
 pub async fn backfill<T: Transport>(agent: &AgentClient, engine: &Engine<T>) -> usize {
     let own = agent.user_id().to_string();
+    backfill_client(agent.client(), &own, engine).await
+}
+
+async fn backfill_client<T: Transport>(client: &Client, own: &str, engine: &Engine<T>) -> usize {
     let scan = async {
         let mut utd = 0usize;
         let mut found: Vec<(u64, String, bool, OriginalSyncRoomMessageEvent)> = Vec::new();
-        for room in agent.client().joined_rooms() {
+        for room in client.joined_rooms() {
             let group = is_group(engine, &room).await;
             let mut opts = MessagesOptions::backward();
             opts.limit = UInt::from(BACKFILL_LIMIT);
@@ -410,10 +499,17 @@ pub async fn backfill<T: Transport>(agent: &AgentClient, engine: &Engine<T>) -> 
     if utd > 0 {
         tracing::debug!("backfill saw {utd} undecryptable event(s)");
     }
+    // a member may have come before a message the history just returned
+    for room in client.joined_rooms() {
+        let id = room.room_id().as_str();
+        if found.iter().any(|(_, room_id, _, _)| room_id == id) {
+            read_listed_members(engine, &room).await;
+        }
+    }
     found.sort_by_key(|(ts, _, _, _)| *ts);
     let added = found
         .iter()
-        .filter(|(_, room_id, group, ev)| ingest_event(engine, &own, ev, room_id, *group))
+        .filter(|(_, room_id, group, ev)| ingest_event(engine, own, ev, room_id, *group))
         .count();
     if added > 0 {
         tracing::info!("backfill added {added} message(s) to the inbox");
@@ -426,6 +522,7 @@ pub async fn backfill<T: Transport>(agent: &AgentClient, engine: &Engine<T>) -> 
 /// operator can learn which room id is which.
 pub async fn survey_rooms<T: Transport>(agent: &AgentClient, engine: &Engine<T>, log_all: bool) {
     let observers = sync_dm_observers(agent, engine);
+    engine.forget_all_members();
     let mut map = BTreeMap::new();
     for room in agent.client().joined_rooms() {
         let id = room.room_id().to_string();
@@ -437,6 +534,7 @@ pub async fn survey_rooms<T: Transport>(agent: &AgentClient, engine: &Engine<T>,
         map.insert(id, seen);
     }
     let previous = engine.set_joined_rooms(map.clone());
+    read_all_listed_members(agent.client(), engine).await;
     engine.with_allow(|allow| {
         for (id, r) in &map {
             if !log_all && previous.contains_key(id) {
@@ -453,6 +551,9 @@ pub async fn survey_rooms<T: Transport>(agent: &AgentClient, engine: &Engine<T>,
         }
     });
 }
+
+#[cfg(test)]
+mod members_tests;
 
 #[cfg(test)]
 mod tests {

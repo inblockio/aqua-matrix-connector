@@ -72,6 +72,10 @@ The `aqua-matrix-agent` binary is one-shot only (`--message` / `--read` / `--pri
 
 The `claude -p` daemon is a separate workspace binary (`aqua-matrix-claude-p`), built on the generic `aqua-matrix-relay` crate (implement the `MessageHandler` trait, call `run_daemon()` for the connect-rotate-sync-watermark lifecycle); it forwards inbound DMs to the `claude` CLI. Ready-to-install systemd user units ship under `systemd/`. See [`docs/REFERENCE.md`](docs/REFERENCE.md) and `Skills/claude-channel/SKILL.md` for setup and tuning.
 
+## Messenger: who is in a listed room
+
+`list_recipients` gives each `[[rooms]]` entry `members` (accounts joined or invited, the bridge's own included, sorted) and `members_at_ms`, read from the server at connect and on every membership event, before a later message of the room is delivered. Both are `null` whenever the list is not known for certain (read running or failed, reconnecting, not joined), so a consumer must treat `null` as "unknown", never as an empty or unchanged room.
+
 ## Using as a library
 
 ```rust

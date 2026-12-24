@@ -202,8 +202,8 @@ impl MessengerConfig {
 pub struct AgentMessenger {
     engine: Arc<Engine<LiveClient>>,
     live: LiveClient,
-    /// The attached agent and its handler, removed on detach.
-    attached: Mutex<Option<(AgentClient, EventHandlerHandle)>>,
+    /// The attached agent and its handlers, removed on detach.
+    attached: Mutex<Option<(AgentClient, [EventHandlerHandle; 2])>>,
 }
 
 impl AgentMessenger {
@@ -259,9 +259,10 @@ impl AgentMessenger {
     /// attachment.
     pub async fn attach(&self, agent: &AgentClient) {
         self.detach().await;
+        let members = crate::inbound::register_member_handler(agent.client(), self.engine.clone());
         crate::inbound::survey_rooms(agent, &self.engine, false).await;
-        let handle = crate::inbound::register_message_handler(agent, self.engine.clone());
-        *self.attached.lock().unwrap() = Some((agent.clone(), handle));
+        let messages = crate::inbound::register_message_handler(agent, self.engine.clone());
+        *self.attached.lock().unwrap() = Some((agent.clone(), [members, messages]));
         self.live.set(Some(agent.clone())).await;
         self.engine.set_status(|s| {
             s.connected = true;
@@ -282,9 +283,12 @@ impl AgentMessenger {
     pub async fn detach(&self) {
         self.live.set(None).await;
         let prev = self.attached.lock().unwrap().take();
-        if let Some((agent, handle)) = prev {
-            agent.client().remove_event_handler(handle);
+        if let Some((agent, handles)) = prev {
+            for h in handles {
+                agent.client().remove_event_handler(h);
+            }
         }
+        self.engine.forget_all_members();
         self.engine.set_status(|s| s.connected = false);
     }
 
