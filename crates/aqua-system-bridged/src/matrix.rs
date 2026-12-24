@@ -13,8 +13,8 @@ use aqua_matrix_agent::{
 use aqua_messenger::allowlist::{invite_action, InviteAction};
 use aqua_messenger::{Dest, ReplyRef, SeenRoom};
 use aqua_messenger_matrix::inbound::{
-    backfill, counted_members, counted_members_opt, register_message_handler, snapshot_count,
-    survey_rooms, sync_dm_observers,
+    backfill, counted_members, counted_members_opt, register_member_handler,
+    register_message_handler, snapshot_count, survey_rooms, sync_dm_observers,
 };
 use matrix_sdk::{
     config::SyncSettings,
@@ -164,8 +164,10 @@ async fn run_cycle(
     role: DeviceRole,
 ) -> &'static str {
     let own = agent.user_id().to_string();
-    let mut handles: Vec<EventHandlerHandle> =
-        vec![register_message_handler(agent, shared.clone())];
+    let mut handles: Vec<EventHandlerHandle> = vec![
+        register_member_handler(agent.client(), shared.clone()),
+        register_message_handler(agent, shared.clone()),
+    ];
     if role == DeviceRole::Primary {
         handles.push(register_invite_handler(agent, shared.clone(), own.clone()));
     }
@@ -226,6 +228,8 @@ async fn run_cycle(
     for h in handles {
         agent.client().remove_event_handler(h);
     }
+    // nothing watches the rooms until the next survey
+    shared.forget_all_members();
     exit
 }
 

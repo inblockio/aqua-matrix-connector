@@ -1602,3 +1602,74 @@ async fn a_rejected_observer_row_is_audited_and_the_lists_stay() {
     assert!(rows[0]["reason"].as_str().unwrap().contains("observer dup"));
     assert_eq!(rows[0]["kept"], "last_good");
 }
+
+/// The room entry of `list_recipients` for the one listed room.
+async fn listed_room(e: &Engine<Mock>) -> Value {
+    let r = e.handle(Request::ListRecipients).await;
+    serde_json::to_value(r).unwrap()["data"]["rooms"][0].clone()
+}
+
+fn with_listed_room(tag: &str) -> Arc<Engine<Mock>> {
+    let d = dir(tag);
+    let file = d.join("allow.toml");
+    std::fs::write(&file, "[[rooms]]\nname = \"daily\"\nroom_id = \"!daily:x\"\n").unwrap();
+    let e = Engine::new(
+        Profile::host(),
+        &d,
+        AllowList::new(file),
+        Mock::default(),
+    );
+    e.note_joined_room(
+        "!daily:x",
+        aqua_messenger::SeenRoom {
+            display_name: Some("Daily".into()),
+            joined_members: 2,
+            is_direct: false,
+        },
+    );
+    Arc::new(e)
+}
+
+#[tokio::test]
+async fn members_are_null_while_read_and_a_late_older_read_is_dropped() {
+    let e = with_listed_room("members-running");
+    let (tx_old, rx_old) = tokio::sync::oneshot::channel::<Vec<String>>();
+    let (tx_new, rx_new) = tokio::sync::oneshot::channel::<Vec<String>>();
+    e.read_members("!daily:x", async { Some(vec!["@a:x".into()]) })
+        .await;
+    assert_eq!(listed_room(&e).await["members"], json!(["@a:x"]));
+    let e2 = e.clone();
+    let old = tokio::spawn(async move {
+        e2.read_members("!daily:x", async { rx_old.await.ok() }).await
+    });
+    tokio::task::yield_now().await;
+    // running: not the list of before
+    assert_eq!(listed_room(&e).await["members"], Value::Null);
+    let e3 = e.clone();
+    let new = tokio::spawn(async move {
+        e3.read_members("!daily:x", async { rx_new.await.ok() }).await
+    });
+    tokio::task::yield_now().await;
+    tx_new.send(vec!["@c:x".into(), "@b:x".into()]).unwrap();
+    new.await.unwrap();
+    tx_old.send(vec!["@a:x".into()]).unwrap();
+    old.await.unwrap();
+    assert_eq!(listed_room(&e).await["members"], json!(["@b:x", "@c:x"]));
+    // a room no longer joined has no known list
+    e.set_joined_rooms(Default::default());
+    assert_eq!(listed_room(&e).await["members"], Value::Null);
+}
+
+#[tokio::test]
+async fn the_old_room_fields_are_unchanged() {
+    let e = with_listed_room("members-old-fields");
+    e.read_members("!daily:x", async { Some(vec!["@a:x".into()]) })
+        .await;
+    let mut room = listed_room(&e).await;
+    let map = room.as_object_mut().unwrap();
+    assert!(map.remove("members").is_some() && map.remove("members_at_ms").is_some());
+    assert_eq!(
+        room.to_string(),
+        r#"{"display_name":"Daily","joined":true,"joined_members":2,"name":"daily","note":null,"room_id":"!daily:x","sends_left_in_window":20}"#
+    );
+}
