@@ -500,6 +500,10 @@ async fn backfill_client<T: Transport>(
                 };
                 let mut reached_known = false;
                 for event in resp.chunk {
+                    // by id alone: also when its keys are gone (a new store)
+                    reached_known |= event
+                        .event_id()
+                        .is_some_and(|id| known_events.contains(id.as_str()));
                     if event.kind.is_utd() {
                         utd += 1;
                         continue;
@@ -510,7 +514,6 @@ async fn backfill_client<T: Transport>(
                     else {
                         continue;
                     };
-                    reached_known |= known_events.contains(msg.event_id().as_str());
                     if let Some(orig) = msg.as_original() {
                         found.push((
                             u64::from(orig.origin_server_ts.0),

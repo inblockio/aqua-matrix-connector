@@ -130,17 +130,27 @@ async fn a_timeout_keeps_the_pages_already_read() {
     assert!(has(&rig, 17..=46));
 }
 
+/// An event the client has no key for.
+fn sealed(id: &str) -> Value {
+    json!({"type": "m.room.encrypted", "sender": "@tim:x", "event_id": id,
+        "origin_server_ts": 5, "room_id": DAILY,
+        "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AAAA",
+            "device_id": "D", "sender_key": "K", "session_id": "S"}})
+}
+
 #[tokio::test]
 async fn a_page_of_undecryptable_and_other_events_does_not_end_the_search() {
     let rig = knowing("utd", 1).await;
-    // carries the known id, but cannot be read
-    let sealed = json!({"type": "m.room.encrypted", "sender": "@tim:x", "event_id": "$n1",
-        "origin_server_ts": 5, "room_id": DAILY,
-        "content": {"algorithm": "m.megolm.v1.aes-sha2", "ciphertext": "AAAA",
-            "device_id": "D", "sender_key": "K", "session_id": "S"}});
     let reaction = json!({"type": "m.reaction", "sender": "@tim:x", "event_id": "$r",
         "origin_server_ts": 6, "room_id": DAILY,
         "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$n1", "key": "+"}}});
-    let pages = vec![page(10..=11), vec![sealed, reaction], page(1..=3)];
+    let pages = vec![page(10..=11), vec![sealed("$lost"), reaction], page(1..=3)];
     assert_eq!(run(&rig, pages, BACKFILL_TIMEOUT).await, (4, 3, Vec::new()));
+}
+
+#[tokio::test]
+async fn a_known_event_ends_the_search_even_without_its_key() {
+    let rig = knowing("newstore", 1).await;
+    let pages = vec![vec![sealed("$new"), sealed("$n1")], vec![sealed("$old")]];
+    assert_eq!(run(&rig, pages, BACKFILL_TIMEOUT).await, (0, 1, Vec::new()));
 }
