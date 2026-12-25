@@ -71,7 +71,16 @@ pub(crate) async fn restore_if_needed(client: &Client, store_dir: &Path) {
     );
     match client.encryption().recovery().recover(&key).await {
         Ok(()) => {
-            tracing::info!("recovery restore succeeded; cross-signing secrets recovered from SSSS");
+            // `Ok` does not say that any key came back, so ask what is there now.
+            let complete = client
+                .encryption()
+                .cross_signing_status()
+                .await
+                .is_some_and(|status| status.is_complete());
+            tracing::info!(
+                cross_signing_complete = complete,
+                "recovery restore ran without error"
+            );
         }
         Err(e) => {
             tracing::warn!("recovery restore failed: {e:#}");
