@@ -135,7 +135,13 @@ impl Rig {
             ..Server::default()
         }));
         let url = fake_homeserver(server.clone()).await;
-        let client = Client::builder().homeserver_url(url).build().await.unwrap();
+        // No event cache, as in the agent's own client.
+        let client = Client::builder()
+            .homeserver_url(url)
+            .with_event_cache(false)
+            .build()
+            .await
+            .unwrap();
         client
             .restore_session(MatrixSession {
                 meta: SessionMeta {

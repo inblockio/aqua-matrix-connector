@@ -631,6 +631,8 @@ async fn build_and_restore(
     let client = Client::builder()
         .homeserver_url(matrix_url)
         .sqlite_store(store_dir, None)
+        // No event cache: it would store synced message text on disk without a passphrase.
+        .with_event_cache(false)
         .build()
         .await
         .context("failed to build Matrix client")?;
@@ -5126,5 +5128,98 @@ mod config_concurrency_tests {
             persisted.session.unwrap().refresh_token.as_deref(),
             Some("rt3")
         );
+    }
+}
+
+#[cfg(test)]
+mod store_content_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const MARKER: &str = "plaintext-marker-7f3a9c";
+
+    /// Answers `/sync` with one plain text message and everything else with
+    /// what lets the sync go through.
+    async fn fake_homeserver() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = head.split(' ').nth(1).unwrap_or("");
+                    let (status, json) = if path.starts_with("/_matrix/client/versions") {
+                        ("200 OK", r#"{"versions":["v1.11"]}"#.to_owned())
+                    } else if path.contains("/sync") {
+                        let sync = serde_json::json!({
+                            "next_batch": "s1",
+                            "device_one_time_keys_count": {"signed_curve25519": 50},
+                            "rooms": {"join": {"!r:example.org": {"timeline": {"events": [{
+                                "type": "m.room.message",
+                                "event_id": "$m:example.org",
+                                "sender": "@tim:example.org",
+                                "origin_server_ts": 1_790_000_000_000u64,
+                                "content": {"msgtype": "m.text", "body": MARKER},
+                            }]}}}},
+                        });
+                        ("200 OK", sync.to_string())
+                    } else {
+                        (
+                            "404 Not Found",
+                            r#"{"errcode":"M_NOT_FOUND","error":"none"}"#.to_owned(),
+                        )
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// The store is opened without a passphrase, so the text of a synced
+    /// message must not be written into it (matrix-sdk's event cache would).
+    #[tokio::test]
+    async fn synced_message_text_is_not_written_to_the_store() {
+        let dir = std::env::temp_dir().join(format!("aqua-store-content-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = build_and_restore(
+            &fake_homeserver().await,
+            &dir,
+            &"@agent:example.org".try_into().unwrap(),
+            &"DEVICE".into(),
+            "token",
+        )
+        .await
+        .unwrap();
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        // The event cache is written by a background task.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+        assert!(
+            client.get_room(matrix_sdk::ruma::room_id!("!r:example.org")).is_some(),
+            "the sync with the message was processed"
+        );
+        let mut files = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            files += 1;
+            assert!(
+                !bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
+                "message text found in {}",
+                path.display()
+            );
+        }
+        assert!(files > 0, "the store was written");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
