@@ -627,6 +627,28 @@ impl<T: Transport> Engine<T> {
         self.inbox.lock().unwrap().contains(event_id)
     }
 
+    /// What the inbox and the audit log already know: `(event ids, room
+    /// ids)`. A room is known by an inbox entry or by an audit row about one of
+    /// its events.
+    pub fn known_history(&self) -> (HashSet<String>, HashSet<String>) {
+        let (mut events, mut rooms) = self.inbox.lock().unwrap().known_ids();
+        // no audit log yet means nothing more is known
+        let text = std::fs::read_to_string(self.state_dir.join("audit.jsonl")).unwrap_or_default();
+        for row in text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        {
+            let Some(id) = row["event_id"].as_str() else {
+                continue;
+            };
+            events.insert(id.to_string());
+            if let Some(room) = row["room"].as_str() {
+                rooms.insert(room.to_string());
+            }
+        }
+        (events, rooms)
+    }
+
     // ---- request side ----------------------------------------------------
 
     /// Resolve a `to` argument to an allow-listed person or listed room.

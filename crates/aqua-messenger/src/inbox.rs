@@ -404,6 +404,14 @@ impl Inbox {
         self.seen.contains_key(event_id)
     }
 
+    /// Ids of the events ingested, and the rooms that still have an entry.
+    pub fn known_ids(&self) -> (HashSet<String>, HashSet<String>) {
+        (
+            self.seen.keys().cloned().collect(),
+            self.entries.iter().map(|e| e.room_id.clone()).collect(),
+        )
+    }
+
     /// The highest seq assigned so far (0 when none ever). A session can pass
     /// this as `after_seq` to wait only for replies that arrive after its send.
     pub fn high_water(&self) -> u64 {
