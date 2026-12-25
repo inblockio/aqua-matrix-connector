@@ -860,6 +860,7 @@ fn spawn_shutdown_listener(shutdown: Arc<Notify>) {
 ///
 /// `shutdown` is fired by the daemon's SIGTERM/SIGINT listener; observing it
 /// returns the `"shutdown"` sentinel so [`run_daemon`] can exit cleanly.
+#[allow(clippy::too_many_arguments)]
 async fn run_cycle<H: MessageHandler>(
     agent: &AgentClient,
     target: &Arc<String>,
@@ -1952,7 +1953,7 @@ fn redelivery_for<'a>(
     bound_rooms: &[String],
     dm_room: Option<&str>,
 ) -> Redelivery<'a> {
-    let answers_here = bound_rooms.iter().any(|b| *b == item.room_id)
+    let answers_here = bound_rooms.contains(&item.room_id)
         || dm_room == Some(item.room_id.as_str());
     match ThreadReply::of(&item.room_id, &item.event_id, item.thread_root.as_deref()) {
         Some(t) if answers_here => Redelivery::Thread(t),
@@ -2079,7 +2080,7 @@ impl Watermark {
     fn advance(&self, ts_ms: u64) {
         let advanced = self
             .value
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 (ts_ms > v).then_some(ts_ms)
             })
             .is_ok();
