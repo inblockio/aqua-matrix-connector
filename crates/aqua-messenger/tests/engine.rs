@@ -468,6 +468,92 @@ async fn socket_backend_serves_the_engine_and_describe() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Serve an engine that offers `wait_for_reply` on a socket of its own.
+fn waiting_engine(tag: &str) -> (Arc<Engine<Mock>>, PathBuf, PathBuf, tokio::task::JoinHandle<()>) {
+    let d = dir(tag);
+    let owner = Recipient {
+        name: "owner".into(),
+        mxid: OWNER.into(),
+        note: None,
+    };
+    let e = Arc::new(Engine::new(
+        Profile::embedded_agent("M", "owner").with_wait_for_reply(),
+        &d,
+        AllowList::owner_only(owner, None, "M"),
+        Mock::default(),
+    ));
+    let sock = d.join("m.sock");
+    let listener = server::bind_socket(&sock).unwrap();
+    let task = tokio::spawn(server::serve(listener, e.clone()));
+    (e, d, sock, task)
+}
+
+/// Open a connection and send a wait on it; the connection is the caller's.
+async fn start_wait(sock: &Path) -> tokio::net::UnixStream {
+    use tokio::io::AsyncWriteExt;
+    let mut c = tokio::net::UnixStream::connect(sock).await.unwrap();
+    let req = Request::WaitForReply {
+        from: "owner".into(),
+        timeout_s: 10,
+        after_seq: None,
+        by: None,
+        session: None,
+    };
+    let line = format!("{}\n", serde_json::to_string(&req).unwrap());
+    c.write_all(line.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c
+}
+
+async fn answer(mut c: tokio::net::UnixStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut out = String::new();
+    tokio::time::timeout(Duration::from_secs(5), c.read_to_string(&mut out))
+        .await
+        .expect("an answer within five seconds")
+        .unwrap();
+    out
+}
+
+/// A caller that is gone must not take a message with it: its wait ends, and
+/// the message stays new for the next caller.
+#[tokio::test]
+async fn a_wait_whose_caller_is_gone_takes_no_message() {
+    let (e, d, sock, task) = waiting_engine("gone");
+    drop(start_wait(&sock).await);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    e.ingest(text_entry("$g1", "!dm:localhost", OWNER, None, None));
+    let t = answer(start_wait(&sock).await).await;
+    assert!(t.contains("body of $g1"), "{t}");
+    task.abort();
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A caller that only closed its writing side still listens: it gets the
+/// answer. When it then goes away as well, its wait ends too.
+#[tokio::test]
+async fn a_wait_with_a_closed_writer_still_answers() {
+    use tokio::io::AsyncWriteExt;
+    let (e, d, sock, task) = waiting_engine("half");
+    let mut c = start_wait(&sock).await;
+    c.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    e.ingest(text_entry("$h1", "!dm:localhost", OWNER, None, None));
+    let t = answer(c).await;
+    assert!(t.contains("body of $h1"), "{t}");
+
+    let mut c = start_wait(&sock).await;
+    c.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(c);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    e.ingest(text_entry("$h2", "!dm:localhost", OWNER, None, None));
+    let t = answer(start_wait(&sock).await).await;
+    assert!(t.contains("body of $h2"), "{t}");
+    task.abort();
+    let _ = std::fs::remove_dir_all(d);
+}
+
 const EXTRA: &str = r#"
 [[rooms]]
 name = "team"

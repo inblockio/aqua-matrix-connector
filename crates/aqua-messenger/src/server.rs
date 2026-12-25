@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Interest};
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::engine::{Engine, Transport};
@@ -16,6 +17,10 @@ use crate::proto::{self, Request, Response};
 
 /// Largest request line accepted on the socket.
 const MAX_REQUEST_BYTES: u64 = 256 * 1024;
+
+/// How often a wait looks whether a caller that closed its writing side is
+/// still there to read the answer.
+const HALF_CLOSED_CHECK: Duration = Duration::from_millis(200);
 
 /// Bind the socket (mode 600). Refuses when another process answers on it
 /// (single owner per identity); removes a stale socket file.
@@ -63,10 +68,34 @@ async fn handle_conn<T: Transport>(
     let mut line = String::new();
     reader.read_line(&mut line).await?;
     let resp = match serde_json::from_str::<Request>(line.trim()) {
+        // Only a wait ends with its caller. It marks what it returns as seen,
+        // so a wait nobody listens to any more would swallow the next message.
+        // Every other request runs to its end: a send must not stop halfway.
+        // `biased`: with both ready, the caller that is gone counts.
+        Ok(req @ Request::WaitForReply { .. }) => tokio::select! {
+            biased;
+            () = caller_gone(&mut reader, &wr) => return Ok(()),
+            resp = engine.handle(req) => resp,
+        },
         Ok(req) => engine.handle(req).await,
         Err(e) => Response::err(format!("bad request: {e}")),
     };
     wr.write_all(proto::encode_line(&resp).as_bytes()).await?;
     wr.flush().await?;
     Ok(())
+}
+
+/// Resolves when the caller has closed the connection for good. A caller that
+/// only closed its writing side still reads, and keeps its answer.
+async fn caller_gone<R: AsyncRead + Unpin>(rd: &mut R, wr: &OwnedWriteHalf) {
+    // Nothing more is expected on this connection, so this rests until it
+    // ends; an error (reset) is an end as well.
+    let mut buf = [0u8; 256];
+    while matches!(rd.read(&mut buf).await, Ok(n) if n > 0) {}
+    loop {
+        match wr.ready(Interest::WRITABLE).await {
+            Ok(ready) if !ready.is_write_closed() => tokio::time::sleep(HALF_CLOSED_CHECK).await,
+            _ => return,
+        }
+    }
 }
