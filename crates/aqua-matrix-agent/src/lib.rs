@@ -653,7 +653,7 @@ async fn build_and_restore(
         .restore_session(session, matrix_sdk::store::RoomLoadSettings::default())
         .await
         .context("failed to restore session")?;
-    if let Err(e) = purge_media_cache(&client).await {
+    if let Err(e) = purge_media_cache(&client, store_dir).await {
         tracing::warn!("could not clear the media cache: {e:#}");
     }
     // Every Client built here opens its OWN OlmMachine over the SAME SQLite
@@ -675,26 +675,20 @@ async fn build_and_restore(
 /// retention policy set here is kept in the media store and caches nothing from
 /// then on. The first time, `clean` removes what an earlier version cached and
 /// `optimize` rewrites the database, because deleted rows stay readable in its
-/// pages. Touches only the media store.
-async fn purge_media_cache(client: &Client) -> Result<()> {
+/// pages. Touches only the media store. That it is done stands in a file of its
+/// own: the policy alone would also be there after a start that was cut short.
+async fn purge_media_cache(client: &Client, store_dir: &Path) -> Result<()> {
+    let done = store_dir.join("media-cache-cleared");
     let media = client.media();
     let policy = MediaRetentionPolicy::empty().with_max_file_size(Some(0));
-    let previous = media.media_retention_policy().await?;
-    if previous == policy {
+    if media.media_retention_policy().await? == policy && done.exists() {
         return Ok(());
     }
     media.set_media_retention_policy(policy).await?;
-    let removed = async {
-        media.clean().await?;
-        client.media_store().lock().await?.optimize().await?;
-        anyhow::Ok(())
-    }
-    .await;
-    if removed.is_err() {
-        // So that the next start tries again.
-        media.set_media_retention_policy(previous).await?;
-    }
-    removed
+    media.clean().await?;
+    client.media_store().lock().await?.optimize().await?;
+    std::fs::write(&done, "")?;
+    Ok(())
 }
 
 /// A holder name for the crypto-store lock that is unique per Client, not
@@ -5350,6 +5344,13 @@ mod store_content_tests {
             .await
             .unwrap();
         assert!(!files_holding_the_marker(&dir).is_empty(), "it was cached");
+        // A start that was killed after it had set the policy and before it cleaned.
+        client
+            .media()
+            .set_media_retention_policy(MediaRetentionPolicy::empty().with_max_file_size(Some(0)))
+            .await
+            .unwrap();
+        std::fs::remove_file(dir.join("media-cache-cleared")).unwrap();
         drop(client);
 
         let _client = synced_client(&dir, &homeserver).await;
