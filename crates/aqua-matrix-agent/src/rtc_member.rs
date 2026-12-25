@@ -2720,8 +2720,7 @@ mod tests {
             (UpdateAction::Send, "send"),
             (UpdateAction::Cancel, "cancel"),
         ] {
-            let update =
-                update_delayed_event::msc4140_v1::Request::new("syd_1".to_owned(), action);
+            let update = update_delayed_event::msc4140_v1::Request::new("syd_1".to_owned(), action);
             assert_eq!(
                 wire(update),
                 expect(

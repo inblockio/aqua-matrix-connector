@@ -1589,9 +1589,14 @@ fn assert_session_focus(
             _ => None,
         })
         .unwrap_or_else(|| panic!("{label}: no livekit focus in foci_preferred"));
-    assert_eq!(lk.alias.as_deref(), Some(expect_alias), "{label}: livekit_alias mismatch");
     assert_eq!(
-        lk.service_url.as_deref(), Some(expect_focus_url),
+        lk.alias.as_deref(),
+        Some(expect_alias),
+        "{label}: livekit_alias mismatch"
+    );
+    assert_eq!(
+        lk.service_url.as_deref(),
+        Some(expect_focus_url),
         "{label}: livekit_service_url mismatch"
     );
     // application=m.call, scope=m.room

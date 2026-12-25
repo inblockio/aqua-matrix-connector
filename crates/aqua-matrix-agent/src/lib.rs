@@ -5205,7 +5205,9 @@ mod store_content_tests {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
         assert!(
-            client.get_room(matrix_sdk::ruma::room_id!("!r:example.org")).is_some(),
+            client
+                .get_room(matrix_sdk::ruma::room_id!("!r:example.org"))
+                .is_some(),
             "the sync with the message was processed"
         );
         let mut files = 0;
