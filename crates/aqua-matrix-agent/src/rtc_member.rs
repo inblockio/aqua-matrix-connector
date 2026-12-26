@@ -96,7 +96,9 @@ use matrix_sdk::ruma::api::client::room::get_room_event;
 use matrix_sdk::ruma::api::client::state::{get_state_event_for_key, send_state_event};
 use matrix_sdk::ruma::api::error::{Error as RumaApiError, ErrorKind, FromHttpResponseError};
 use matrix_sdk::ruma::api::path_builder::VersionHistory;
-use matrix_sdk::ruma::api::{IncomingResponse, MatrixVersion, OutgoingRequest, SupportedVersions};
+use matrix_sdk::ruma::api::{
+    IncomingResponseExt, MatrixVersion, OutgoingRequest, OutgoingRequestExt, SupportedVersions,
+};
 use matrix_sdk::ruma::events::call::member::{CallMemberEventContent, CallMemberStateKey};
 use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::ruma::exports::http;
@@ -1403,7 +1405,7 @@ impl RestSession {
             .await
             .map_err(|e| other(anyhow::Error::new(e).context("reading response body")))?;
         let http_response = builder
-            .body(body)
+            .body(&body[..])
             .map_err(|e| other(anyhow!("response: {e}")))?;
         R::IncomingResponse::try_from_http_response(http_response).map_err(|e| match e {
             FromHttpResponseError::Server(err) => {
@@ -1634,7 +1636,7 @@ impl LiveTransport {
         &self,
         delay: Duration,
     ) -> std::result::Result<String, (bool, OpError)> {
-        let req = delayed_state_event::unstable::Request::new(
+        let req = delayed_state_event::msc4140::Request::new(
             self.room_id.clone(),
             self.key().as_ref().to_owned(),
             DelayParameters::Timeout { timeout: delay },
@@ -1652,9 +1654,9 @@ impl LiveTransport {
     async fn update_delayed_once(
         &self,
         delay_id: &str,
-        action: update_delayed_event::unstable::UpdateAction,
+        action: update_delayed_event::UpdateAction,
     ) -> std::result::Result<(), (bool, OpError)> {
-        let req = update_delayed_event::unstable::Request::new(delay_id.to_owned(), action);
+        let req = update_delayed_event::msc4140_v1::Request::new(delay_id.to_owned(), action);
         self.session.send(req).await.map(|_| ())
     }
 
@@ -1691,7 +1693,7 @@ impl MemberTransport for LiveTransport {
     }
 
     async fn restart_leave(&mut self, delay_id: &str) -> OpResult<()> {
-        use update_delayed_event::unstable::UpdateAction;
+        use update_delayed_event::UpdateAction;
         with_token!(
             self,
             self.update_delayed_once(delay_id, UpdateAction::Restart)
@@ -1700,7 +1702,7 @@ impl MemberTransport for LiveTransport {
     }
 
     async fn send_leave_now(&mut self, delay_id: &str) -> OpResult<()> {
-        use update_delayed_event::unstable::UpdateAction;
+        use update_delayed_event::UpdateAction;
         with_token!(
             self,
             self.update_delayed_once(delay_id, UpdateAction::Send).await
@@ -1712,7 +1714,7 @@ impl MemberTransport for LiveTransport {
     }
 
     async fn cancel_leave(&mut self, delay_id: &str) -> OpResult<()> {
-        use update_delayed_event::unstable::UpdateAction;
+        use update_delayed_event::UpdateAction;
         with_token!(
             self,
             self.update_delayed_once(delay_id, UpdateAction::Cancel)
@@ -2650,6 +2652,84 @@ mod tests {
             "old leave completed before the new join: {calls:?}"
         );
         drop(new);
+    }
+
+    /// The delayed-event requests in the MSC4140 form our server accepts:
+    /// method, path, query, content type and body, byte for byte. ruma moves
+    /// and re-versions these endpoints, so a bump must not change them
+    /// unnoticed.
+    #[test]
+    fn delayed_event_requests_keep_their_wire_form() {
+        fn wire<R>(request: R) -> (String, String, String, String)
+        where
+            R: OutgoingRequest<PathBuilder = VersionHistory>,
+            for<'a> R::Authentication: AuthScheme<Input<'a> = SendAccessToken<'a>>,
+        {
+            let versions = SupportedVersions {
+                versions: [MatrixVersion::V1_1].into(),
+                features: Default::default(),
+            };
+            let request: http::Request<Vec<u8>> = request
+                .try_into_http_request(
+                    "https://hs.example.org",
+                    SendAccessToken::IfRequired("tok"),
+                    Cow::Owned(versions),
+                )
+                .unwrap();
+            (
+                request.method().to_string(),
+                request.uri().to_string(),
+                request.headers()[http::header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+                String::from_utf8(request.into_body()).unwrap(),
+            )
+        }
+        let expect = |method: &str, uri: &str, body: &str| {
+            (
+                method.to_owned(),
+                format!("https://hs.example.org/_matrix/client/{uri}"),
+                "application/json".to_owned(),
+                body.to_owned(),
+            )
+        };
+
+        let schedule = delayed_state_event::msc4140::Request::new(
+            OwnedRoomId::try_from("!r:example.org").unwrap(),
+            "_@a:example.org_D".to_owned(),
+            DelayParameters::Timeout {
+                timeout: Duration::from_secs(2),
+            },
+            &CallMemberEventContent::new_empty(None),
+        )
+        .unwrap();
+        assert_eq!(
+            wire(schedule),
+            expect(
+                "PUT",
+                "v3/rooms/!r:example.org/state/org.matrix.msc3401.call.member/\
+                 _@a:example.org_D?org.matrix.msc4140.delay=2000",
+                "{}"
+            )
+        );
+
+        use update_delayed_event::UpdateAction;
+        for (action, name) in [
+            (UpdateAction::Restart, "restart"),
+            (UpdateAction::Send, "send"),
+            (UpdateAction::Cancel, "cancel"),
+        ] {
+            let update = update_delayed_event::msc4140_v1::Request::new("syd_1".to_owned(), action);
+            assert_eq!(
+                wire(update),
+                expect(
+                    "POST",
+                    "unstable/org.matrix.msc4140/delayed_events/syd_1",
+                    &format!(r#"{{"action":"{name}"}}"#)
+                )
+            );
+        }
     }
 
     // ---- live transport over a real socket: no Client, no crypto store -----

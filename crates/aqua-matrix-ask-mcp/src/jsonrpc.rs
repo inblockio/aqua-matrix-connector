@@ -79,10 +79,8 @@ where
     let id = req.get("id").cloned();
 
     // Notifications have no `id` and never get a response.
-    if id.is_none() {
-        // e.g. notifications/initialized — nothing to do.
-        return None;
-    }
+    // e.g. notifications/initialized — nothing to do.
+    id.as_ref()?;
     let id = id.unwrap();
 
     match method {

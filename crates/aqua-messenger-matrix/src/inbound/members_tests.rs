@@ -24,16 +24,21 @@ const OTHER: &str = "!other:x";
 const LIST: &str = "[[rooms]]\nname = \"daily\"\nroom_id = \"!daily:x\"\n";
 
 #[derive(Default)]
-struct Server {
+pub(super) struct Server {
     syncs: VecDeque<Value>,
     /// (user, membership), the same for every room.
     members: Vec<(&'static str, &'static str)>,
     refuse_members: bool,
     member_reads: usize,
     history: Vec<Value>,
+    /// History pages, newest first; when set, `history` is not used.
+    pub(super) pages: Vec<Vec<Value>>,
+    /// A page (index) that is answered far too late.
+    pub(super) stalled_page: Option<usize>,
+    pub(super) page_reads: usize,
 }
 
-fn respond(server: &Mutex<Server>, path: &str) -> (u16, Value, Duration) {
+fn respond(server: &Mutex<Server>, path: &str, query: &str) -> (u16, Value, Duration) {
     let mut s = server.lock().unwrap();
     let mut delay = Duration::ZERO;
     let body = if path.ends_with("/versions") {
@@ -49,7 +54,23 @@ fn respond(server: &Mutex<Server>, path: &str) -> (u16, Value, Duration) {
         let chunk: Vec<Value> = s.members.iter().map(|(u, m)| member(u, m)).collect();
         json!({"chunk": chunk})
     } else if path.ends_with("/messages") {
-        json!({"start": "a", "chunk": s.history})
+        s.page_reads += 1;
+        // the token of page N is "pN"
+        let page = query
+            .split('&')
+            .find_map(|q| q.strip_prefix("from=p"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0);
+        if s.stalled_page == Some(page) {
+            delay = Duration::from_secs(60);
+        }
+        match s.pages.get(page) {
+            Some(chunk) if page + 1 < s.pages.len() => {
+                json!({"start": "a", "end": format!("p{}", page + 1), "chunk": chunk})
+            }
+            Some(chunk) => json!({"start": "a", "chunk": chunk}),
+            None => json!({"start": "a", "chunk": s.history}),
+        }
     } else {
         json!({})
     };
@@ -76,7 +97,8 @@ async fn fake_homeserver(server: Arc<Mutex<Server>>) -> String {
                                 .and_then(|(_, v)| v.trim().parse::<usize>().ok())
                                 .unwrap_or(0);
                             let target = head.split_whitespace().nth(1).unwrap_or("");
-                            let path = target.split('?').next().unwrap_or("").to_string();
+                            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                            let path = (path.to_string(), query.to_string());
                             if buf.len() >= i + 4 + len {
                                 break (i + 4, len, path);
                             }
@@ -87,7 +109,7 @@ async fn fake_homeserver(server: Arc<Mutex<Server>>) -> String {
                         }
                     };
                     buf.drain(..head_end + len);
-                    let (status, body, delay) = respond(&server, &path);
+                    let (status, body, delay) = respond(&server, &path.0, &path.1);
                     tokio::time::sleep(delay).await;
                     let body = body.to_string();
                     let resp = format!(
@@ -120,22 +142,28 @@ fn sync_of(room: &str, events: Vec<Value>) -> Value {
     json!({"rooms": {"join": {room: {"timeline": {"events": events}}}}})
 }
 
-struct Rig {
-    server: Arc<Mutex<Server>>,
-    client: Client,
-    engine: Arc<Engine<LiveClient>>,
+pub(super) struct Rig {
+    pub(super) server: Arc<Mutex<Server>>,
+    pub(super) client: Client,
+    pub(super) engine: Arc<Engine<LiveClient>>,
     allow: PathBuf,
 }
 
 impl Rig {
     /// A client in `room` with both handlers registered; three members.
-    async fn new(tag: &str, room: &str) -> Rig {
+    pub(super) async fn new(tag: &str, room: &str) -> Rig {
         let server = Arc::new(Mutex::new(Server {
             members: vec![(OWN, "join"), ("@tim:x", "join"), ("@front:x", "join")],
             ..Server::default()
         }));
         let url = fake_homeserver(server.clone()).await;
-        let client = Client::builder().homeserver_url(url).build().await.unwrap();
+        // No event cache, as in the agent's own client.
+        let client = Client::builder()
+            .homeserver_url(url)
+            .with_event_cache(false)
+            .build()
+            .await
+            .unwrap();
         client
             .restore_session(MatrixSession {
                 meta: SessionMeta {
@@ -318,7 +346,8 @@ async fn backfill_reads_the_list_after_the_history() {
     rig.set_members(&[(OWN, "join"), ("@tim:x", "join"), ("@mallory:x", "join")]);
     rig.server.lock().unwrap().history = vec![message("$old")];
     let seen = rig.at_delivery();
-    assert_eq!(backfill_client(&rig.client, OWN, &rig.engine).await, 1);
+    let done = backfill_client(&rig.client, OWN, &rig.engine, BACKFILL_TIMEOUT).await;
+    assert_eq!(done.added, 1);
     assert_eq!(seen.await.unwrap(), json!([OWN, "@mallory:x", "@tim:x"]));
 }
 

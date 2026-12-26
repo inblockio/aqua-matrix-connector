@@ -316,6 +316,12 @@ pub(crate) fn rtc_member_state_key_for(
 /// therefore re-sends the SAME `created_ts` (the first event's
 /// `origin_server_ts`) with a larger `expires`; a changed `created_ts` reads as a
 /// new membership (a rejoin) to Element Call's key-sharing logic.
+///
+/// The focus keeps the `livekit` type with `livekit_alias` and
+/// `livekit_service_url`, the form our server and Element Call read today. ruma
+/// calls it legacy (the merged MSC4195 says `m.livekit` with a `url`), hence the
+/// `allow`.
+#[allow(deprecated)]
 pub(crate) fn rtc_member_content(
     device_id: &str,
     livekit_alias: &str,
@@ -323,14 +329,13 @@ pub(crate) fn rtc_member_content(
     created_ts: Option<MilliSecondsSinceUnixEpoch>,
     expires: Option<std::time::Duration>,
 ) -> CallMemberEventContent {
+    let mut focus = LivekitFocus::with_service_url(livekit_service_url.to_owned());
+    focus.alias = Some(livekit_alias.to_owned());
     CallMemberEventContent::new(
         Application::Call(CallApplicationContent::new(String::new(), CallScope::Room)),
         device_id.into(),
         ActiveFocus::Livekit(ActiveLivekitFocus::new()),
-        vec![Focus::Livekit(LivekitFocus::new(
-            livekit_alias.to_owned(),
-            livekit_service_url.to_owned(),
-        ))],
+        vec![Focus::LegacyLivekit(focus)],
         created_ts,
         expires,
     )
@@ -373,7 +378,14 @@ mod tests {
         assert_eq!(v["created_ts"], 1_790_000_000_000u64);
         assert_eq!(v["expires"], 5 * 3600 * 1000);
         assert_eq!(v["focus_active"]["type"], "livekit");
-        assert_eq!(v["foci_preferred"][0]["livekit_alias"], "!room:example.org");
+        assert_eq!(
+            v["foci_preferred"][0],
+            serde_json::json!({
+                "type": "livekit",
+                "livekit_alias": "!room:example.org",
+                "livekit_service_url": "https://example.org/livekit/jwt",
+            })
+        );
 
         let join = rtc_member_content("D", "a", "u", None, None);
         let v = serde_json::to_value(&join).unwrap();

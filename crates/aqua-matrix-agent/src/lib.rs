@@ -34,6 +34,7 @@ pub use rtc_keys::{
 pub use rtc_member::{RtcMemberTiming, RtcMembership, RtcRejoined};
 
 use anyhow::{anyhow, Context, Result};
+use matrix_sdk::media::MediaRetentionPolicy;
 use matrix_sdk::{
     config::SyncSettings,
     room::MessagesOptions,
@@ -631,6 +632,8 @@ async fn build_and_restore(
     let client = Client::builder()
         .homeserver_url(matrix_url)
         .sqlite_store(store_dir, None)
+        // No event cache: it would store synced message text on disk without a passphrase.
+        .with_event_cache(false)
         .build()
         .await
         .context("failed to build Matrix client")?;
@@ -650,6 +653,9 @@ async fn build_and_restore(
         .restore_session(session, matrix_sdk::store::RoomLoadSettings::default())
         .await
         .context("failed to restore session")?;
+    if let Err(e) = purge_media_cache(&client, store_dir).await {
+        tracing::warn!("could not clear the media cache: {e:#}");
+    }
     // Every Client built here opens its OWN OlmMachine over the SAME SQLite
     // crypto store, and callers routinely keep more than one alive (token
     // rotation builds a fresh Client while clones of the old one live on in
@@ -663,6 +669,26 @@ async fn build_and_restore(
         .await
         .context("failed to enable the crypto-store lock")?;
     Ok(client)
+}
+
+/// The store has no passphrase, so no file may stay in the media cache. The
+/// retention policy set here is kept in the media store and caches nothing from
+/// then on. The first time, `clean` removes what an earlier version cached and
+/// `optimize` rewrites the database, because deleted rows stay readable in its
+/// pages. Touches only the media store. That it is done stands in a file of its
+/// own: the policy alone would also be there after a start that was cut short.
+async fn purge_media_cache(client: &Client, store_dir: &Path) -> Result<()> {
+    let done = store_dir.join("media-cache-cleared");
+    let media = client.media();
+    let policy = MediaRetentionPolicy::empty().with_max_file_size(Some(0));
+    if media.media_retention_policy().await? == policy && done.exists() {
+        return Ok(());
+    }
+    media.set_media_retention_policy(policy).await?;
+    media.clean().await?;
+    client.media_store().lock().await?.optimize().await?;
+    std::fs::write(&done, "")?;
+    Ok(())
 }
 
 /// A holder name for the crypto-store lock that is unique per Client, not
@@ -5126,5 +5152,209 @@ mod config_concurrency_tests {
             persisted.session.unwrap().refresh_token.as_deref(),
             Some("rt3")
         );
+    }
+}
+
+#[cfg(test)]
+mod store_content_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const MARKER: &str = "plaintext-marker-7f3a9c";
+
+    /// Answers `/sync` with one plain text message and everything else with
+    /// what lets the sync go through.
+    async fn fake_homeserver() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = head.split(' ').nth(1).unwrap_or("");
+                    let (status, json) = if path.starts_with("/_matrix/client/versions") {
+                        ("200 OK", r#"{"versions":["v1.11"]}"#.to_owned())
+                    } else if path.contains("/media/download/") {
+                        ("200 OK", FILE_MARKER.to_owned())
+                    } else if path.contains("/media/config") {
+                        ("200 OK", r#"{"m.upload.size":1000000}"#.to_owned())
+                    } else if path.contains("/media/v3/upload") {
+                        ("200 OK", r#"{"content_uri":"mxc://example.org/sent"}"#.to_owned())
+                    } else if path.contains("/send/m.room.message/") {
+                        ("200 OK", r#"{"event_id":"$s:example.org"}"#.to_owned())
+                    } else if path.contains("/sync") {
+                        let sync = serde_json::json!({
+                            "next_batch": "s1",
+                            "device_one_time_keys_count": {"signed_curve25519": 50},
+                            "rooms": {"join": {"!r:example.org": {"timeline": {"events": [{
+                                "type": "m.room.message",
+                                "event_id": "$m:example.org",
+                                "sender": "@tim:example.org",
+                                "origin_server_ts": 1_790_000_000_000u64,
+                                "content": {"msgtype": "m.text", "body": MARKER},
+                            }]}}}},
+                        });
+                        ("200 OK", sync.to_string())
+                    } else {
+                        (
+                            "404 Not Found",
+                            r#"{"errcode":"M_NOT_FOUND","error":"none"}"#.to_owned(),
+                        )
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// The store is opened without a passphrase, so the text of a synced
+    /// message must not be written into it (matrix-sdk's event cache would).
+    #[tokio::test]
+    async fn synced_message_text_is_not_written_to_the_store() {
+        let dir = std::env::temp_dir().join(format!("aqua-store-content-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = build_and_restore(
+            &fake_homeserver().await,
+            &dir,
+            &"@agent:example.org".try_into().unwrap(),
+            &"DEVICE".into(),
+            "token",
+        )
+        .await
+        .unwrap();
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        // The event cache is written by a background task.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+        assert!(
+            client
+                .get_room(matrix_sdk::ruma::room_id!("!r:example.org"))
+                .is_some(),
+            "the sync with the message was processed"
+        );
+        let mut files = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            files += 1;
+            assert!(
+                !bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
+                "message text found in {}",
+                path.display()
+            );
+        }
+        assert!(files > 0, "the store was written");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    use matrix_sdk::ruma::events::room::MediaSource;
+
+    const FILE_MARKER: &str = "contents-of-a-file-nobody-may-find-in-the-store";
+
+    async fn synced_client(dir: &Path, homeserver: &str) -> Client {
+        let client = build_and_restore(
+            homeserver,
+            dir,
+            &"@agent:example.org".try_into().unwrap(),
+            &"DEVICE".into(),
+            "token",
+        )
+        .await
+        .unwrap();
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        client
+    }
+
+    /// Store files (`-wal` included) that hold the file's bytes.
+    fn files_holding_the_marker(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                std::fs::read(path)
+                    .unwrap()
+                    .windows(FILE_MARKER.len())
+                    .any(|w| w == FILE_MARKER.as_bytes())
+            })
+            .map(|path| path.display().to_string())
+            .collect()
+    }
+
+    fn file_source() -> MediaSource {
+        MediaSource::Plain("mxc://example.org/file".into())
+    }
+
+    #[tokio::test]
+    async fn downloaded_and_sent_files_are_not_written_to_the_store() {
+        let dir = std::env::temp_dir().join(format!("aqua-store-media-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = synced_client(&dir, &fake_homeserver().await).await;
+
+        let bytes = media::fetch_media(&client, file_source()).await.unwrap();
+        assert_eq!(bytes, FILE_MARKER.as_bytes(), "the download happened");
+        client
+            .get_room(matrix_sdk::ruma::room_id!("!r:example.org"))
+            .unwrap()
+            .send_attachment(
+                "f.txt",
+                &mime_guess::mime::TEXT_PLAIN,
+                FILE_MARKER.as_bytes().to_vec(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(files_holding_the_marker(&dir), Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file cached by an earlier version is gone after the next start.
+    #[tokio::test]
+    async fn files_cached_earlier_are_removed_at_start() {
+        let dir = std::env::temp_dir().join(format!("aqua-store-old-media-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let homeserver = fake_homeserver().await;
+        let client = synced_client(&dir, &homeserver).await;
+        // What the earlier version did: the default policy, the cache on.
+        client
+            .media()
+            .set_media_retention_policy(Default::default())
+            .await
+            .unwrap();
+        let request = matrix_sdk::media::MediaRequestParameters {
+            source: file_source(),
+            format: matrix_sdk::media::MediaFormat::File,
+        };
+        client
+            .media()
+            .get_media_content(&request, true)
+            .await
+            .unwrap();
+        assert!(!files_holding_the_marker(&dir).is_empty(), "it was cached");
+        // A start that was killed after it had set the policy and before it cleaned.
+        client
+            .media()
+            .set_media_retention_policy(MediaRetentionPolicy::empty().with_max_file_size(Some(0)))
+            .await
+            .unwrap();
+        std::fs::remove_file(dir.join("media-cache-cleared")).unwrap();
+        drop(client);
+
+        let _client = synced_client(&dir, &homeserver).await;
+        assert_eq!(files_holding_the_marker(&dir), Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

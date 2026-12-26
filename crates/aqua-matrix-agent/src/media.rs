@@ -37,6 +37,7 @@ use anyhow::{anyhow, Context, Result};
 use matrix_sdk::attachment::{
     AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo,
 };
+use matrix_sdk::Client;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::events::room::message::{MessageType, TextMessageEventContent};
@@ -417,17 +418,7 @@ impl AgentClient {
     /// inbound attachment described by `handle`. The matrix-sdk media layer
     /// handles `MediaSource::Encrypted` automatically.
     pub async fn download_media(&self, handle: &MediaHandle) -> Result<Vec<u8>> {
-        let request = MediaRequestParameters {
-            source: handle.source.clone(),
-            format: MediaFormat::File,
-        };
-        let bytes = self
-            .client()
-            .media()
-            .get_media_content(&request, true)
-            .await
-            .context("failed to download media")?;
-        Ok(bytes)
+        fetch_media(self.client(), handle.source.clone()).await
     }
 
     /// Download an inbound attachment and write it to `dir`, returning the path.
@@ -551,6 +542,20 @@ fn media_pair(msgtype: &MessageType) -> Option<(MediaKind, MediaHandle)> {
         }
         _ => None,
     }
+}
+
+/// Download a file without caching it: the store has no passphrase, so a cached
+/// file would stay readable on disk.
+pub(crate) async fn fetch_media(client: &Client, source: MediaSource) -> Result<Vec<u8>> {
+    let request = MediaRequestParameters {
+        source,
+        format: MediaFormat::File,
+    };
+    client
+        .media()
+        .get_media_content(&request, false)
+        .await
+        .context("failed to download media")
 }
 
 /// Build an `AttachmentConfig` carrying `info` and an optional plain-text caption.

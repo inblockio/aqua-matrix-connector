@@ -15,7 +15,7 @@
 //! only after the list was read again (or is `null`). Backfill, which reads
 //! history outside that loop, reads the lists again after the history.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,8 +41,11 @@ use matrix_sdk::{
     Client, RoomMemberships, RoomState,
 };
 
-/// Per-room history scanned by [`backfill`].
+/// Events per history page read by [`backfill`].
 pub const BACKFILL_LIMIT: u32 = 30;
+/// Most pages [`backfill`] reads back in one room.
+pub const BACKFILL_MAX_PAGES: usize = 20;
+/// Time for the history of all rooms together.
 pub const BACKFILL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on one member-list read; it holds up the sync loop.
 pub const MEMBERS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -443,59 +446,105 @@ fn message_handler<T: Transport>(
     })
 }
 
-/// Scan recent history of every joined room and ingest what the handler-less
-/// catch-up syncs (or downtime) swallowed. Re-offering an ingested message is
-/// a no-op. Returns how many were added.
+/// Read the history of every joined room and ingest what the handler-less
+/// catch-up syncs (or downtime) swallowed. A room is read back page by page
+/// until a page holds a known event, its start, or a limit; a room nothing is
+/// known of gets one page. Re-offering an ingested message is a no-op. Returns
+/// how many were added.
 pub async fn backfill<T: Transport>(agent: &AgentClient, engine: &Engine<T>) -> usize {
     let own = agent.user_id().to_string();
-    backfill_client(agent.client(), &own, engine).await
+    backfill_client(agent.client(), &own, engine, BACKFILL_TIMEOUT)
+        .await
+        .added
 }
 
-async fn backfill_client<T: Transport>(client: &Client, own: &str, engine: &Engine<T>) -> usize {
+struct Backfilled {
+    added: usize,
+    /// Rooms whose history was not read far enough.
+    #[cfg_attr(not(test), allow(dead_code))] // each was warned about; tests read it
+    incomplete: Vec<String>,
+}
+
+fn warn_incomplete(room_id: &str, why: &str) {
+    tracing::warn!(room = %room_id, "backfill {why}; older messages may be missing");
+}
+
+async fn backfill_client<T: Transport>(
+    client: &Client,
+    own: &str,
+    engine: &Engine<T>,
+    limit: Duration,
+) -> Backfilled {
+    let (known_events, known_rooms) = engine.known_history();
+    // outside the scan, so that a timeout keeps what was already read
+    let mut utd = 0usize;
+    let mut found: Vec<(u64, String, bool, OriginalSyncRoomMessageEvent)> = Vec::new();
+    let mut finished = HashSet::new();
+    let mut incomplete = Vec::new();
     let scan = async {
-        let mut utd = 0usize;
-        let mut found: Vec<(u64, String, bool, OriginalSyncRoomMessageEvent)> = Vec::new();
         for room in client.joined_rooms() {
+            let room_id = room.room_id().to_string();
             let group = is_group(engine, &room).await;
-            let mut opts = MessagesOptions::backward();
-            opts.limit = UInt::from(BACKFILL_LIMIT);
-            let resp = match room.messages(opts).await {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(room = %room.room_id(), "backfill failed: {e:#}");
-                    continue;
-                }
-            };
-            for event in resp.chunk {
-                if event.kind.is_utd() {
-                    utd += 1;
-                    continue;
-                }
-                let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
-                    msg,
-                ))) = event.raw().deserialize()
-                else {
-                    continue;
+            let mut from = None;
+            for page in 1.. {
+                let mut opts = MessagesOptions::backward();
+                opts.limit = UInt::from(BACKFILL_LIMIT);
+                opts.from = from.take();
+                let resp = match room.messages(opts).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn_incomplete(&room_id, &format!("failed: {e:#}"));
+                        incomplete.push(room_id.clone());
+                        break;
+                    }
                 };
-                if let Some(orig) = msg.as_original() {
-                    found.push((
-                        u64::from(orig.origin_server_ts.0),
-                        room.room_id().to_string(),
-                        group,
-                        orig.clone(),
-                    ));
+                let mut reached_known = false;
+                for event in resp.chunk {
+                    // by id alone: also when its keys are gone (a new store)
+                    reached_known |= event
+                        .event_id()
+                        .is_some_and(|id| known_events.contains(id.as_str()));
+                    if event.kind.is_utd() {
+                        utd += 1;
+                        continue;
+                    }
+                    let Ok(AnySyncTimelineEvent::MessageLike(
+                        AnySyncMessageLikeEvent::RoomMessage(msg),
+                    )) = event.raw().deserialize()
+                    else {
+                        continue;
+                    };
+                    if let Some(orig) = msg.as_original() {
+                        found.push((
+                            u64::from(orig.origin_server_ts.0),
+                            room_id.clone(),
+                            group,
+                            orig.clone(),
+                        ));
+                    }
                 }
+                if reached_known || !known_rooms.contains(&room_id) || resp.end.is_none() {
+                    break;
+                }
+                if page == BACKFILL_MAX_PAGES {
+                    warn_incomplete(&room_id, "reached its page limit");
+                    incomplete.push(room_id.clone());
+                    break;
+                }
+                from = resp.end;
+            }
+            finished.insert(room_id);
+        }
+    };
+    if tokio::time::timeout(limit, scan).await.is_err() {
+        for room in client.joined_rooms() {
+            let room_id = room.room_id().to_string();
+            if !finished.contains(&room_id) {
+                warn_incomplete(&room_id, &format!("exceeded {}s", limit.as_secs()));
+                incomplete.push(room_id);
             }
         }
-        (found, utd)
-    };
-    let (mut found, utd) = match tokio::time::timeout(BACKFILL_TIMEOUT, scan).await {
-        Ok(v) => v,
-        Err(_) => {
-            tracing::warn!("backfill exceeded {}s; skipped", BACKFILL_TIMEOUT.as_secs());
-            return 0;
-        }
-    };
+    }
     if utd > 0 {
         tracing::debug!("backfill saw {utd} undecryptable event(s)");
     }
@@ -514,7 +563,7 @@ async fn backfill_client<T: Transport>(client: &Client, own: &str, engine: &Engi
     if added > 0 {
         tracing::info!("backfill added {added} message(s) to the inbox");
     }
-    added
+    Backfilled { added, incomplete }
 }
 
 /// Snapshot every joined room (display name, member count, DM flag) into the
@@ -552,6 +601,8 @@ pub async fn survey_rooms<T: Transport>(agent: &AgentClient, engine: &Engine<T>,
     });
 }
 
+#[cfg(test)]
+mod backfill_tests;
 #[cfg(test)]
 mod members_tests;
 

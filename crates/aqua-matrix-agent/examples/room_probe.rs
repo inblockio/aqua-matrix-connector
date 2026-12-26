@@ -364,7 +364,7 @@ async fn fetch_once(r: &Room, since_ms: Option<u64>, limit: usize) -> Result<Vec
         let mut older_than_since = false;
         for ev in &resp.chunk {
             let (Some(event_id), Some(sender), Some(ts)) =
-                (ev.event_id(), ev.kind.sender(), ev.timestamp())
+                (ev.event_id(), ev.sender(), ev.timestamp())
             else {
                 continue;
             };

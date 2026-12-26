@@ -259,6 +259,7 @@ impl ContainerManager {
     ///      e.g. a one-off `CLAUDE_CODE_OAUTH_TOKEN=… aqua-matrix-heartbeat`), else
     ///   2. the durable [`token_file`](Self::token_file), unless `file_override`
     ///      names a specific file to read instead.
+    ///
     /// Fails closed when neither yields a non-empty value — we never spawn a
     /// token-less container. The value is trimmed and never logged.
     // TODO(aqua-security): brokered/minted key
